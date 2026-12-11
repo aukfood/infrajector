@@ -1,0 +1,136 @@
+---
+# Lancé seul : OpenTofu a déjà créé les VM et écrit
+# {{ results_dir }}/{{ campaign }}/inventory.json ; la destruction se fait ensuite
+# à part (tofu destroy). Avec full-cycle.yml, tout est enchaîné.
+
+- name: Campaign inventory and checks
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Campaign identifier required
+      ansible.builtin.assert:
+        that: campaign is match('^[a-z0-9][a-z0-9-]{1,20}$')
+        fail_msg: "campaign is missing or invalid"
+
+    - name: Read the inventory written by OpenTofu
+      ansible.builtin.set_fact:
+        inv: "{{ lookup('ansible.builtin.file', results_dir ~ '/' ~ campaign ~ '/inventory.json') | from_json }}"
+
+    - name: Inventory matches this campaign
+      ansible.builtin.assert:
+        that:
+          - inv.campaign == campaign
+          - inv.access_mode == access_mode
+          - (inv.injectors | selectattr('role', 'equalto', 'leader') | list | length) == 1
+          - (inv.injectors | length) >= 2
+          - (inv.injectors | length) <= (max_injectors | int)
+
+    # Le contenu de la setup key n'est ni lu ni affiché ici : seulement sa présence.
+    - name: NetBird settings (netbird_enabled=true)
+      ansible.builtin.assert:
+        that:
+          - netbird_management_url is match('^https?://')
+          - netbird_setup_key_file is file
+        fail_msg: >-
+          netbird_enabled=true: set netbird_management_url and create
+          {{ netbird_setup_key_file }} (setup key only, mode 600).
+        quiet: true
+      when: netbird_enabled | bool
+
+    - name: Read the scenario (may contain credentials)
+      ansible.builtin.set_fact:
+        sc: "{{ lookup('ansible.builtin.file', scenarios_dir ~ '/' ~ scenario) | from_json }}"
+      no_log: true
+
+    - name: Compute type and counts (same rules as conductor.sh)
+      vars:
+        t: "{{ (sc.scenarioType | default('')) | string | lower }}"
+      ansible.builtin.set_fact:
+        sc_type: "{{ t if t in ['talk', 'office', 'mixed'] else ('mixed' if (sc.office.enabled | default(false)) else 'talk') }}"
+        sc_total: "{{ sc.totalUsers | default(0) | int }}"
+        sc_editors: "{{ (sc.office.documents | default(1) | int) * (sc.office.editorsPerDocument | default(1) | int) }}"
+        sc_editors_in_call: "{{ sc.office.editorsInCall | default(false) | bool }}"
+        injectors: >-
+          {{ [inv.injectors | selectattr('role', 'equalto', 'leader') | first]
+             + (inv.injectors | selectattr('role', 'equalto', 'follower') | sort(attribute='name') | list) }}
+
+    - name: Enough users for each PC, without exceeding the per-VM limit
+      vars:
+        n: "{{ injectors | length }}"
+        headcount: "{{ (sc_editors | int) if sc_type == 'office' else (sc_total | int) }}"
+        limit: "{{ max_browsers_per_vm | int }}"
+      ansible.builtin.assert:
+        that:
+          - headcount | int >= n | int
+          - ((headcount | int) / (n | int)) | round(0, 'ceil') <= limit | int
+        fail_msg: "{{ headcount }} browser(s) for {{ n }} PCs: at least 1 and at most {{ limit }} per PC (max_browsers_per_vm)."
+
+    - name: Add injectors to the inventory
+      ansible.builtin.add_host:
+        name: "{{ item.name }}"
+        groups: ["injectors", "{{ item.role }}s"]
+        ansible_host: "{{ item.ipv4 }}"
+        ansible_user: "{{ username }}"
+      loop: "{{ injectors }}"
+      loop_control:
+        label: "{{ item.name }} ({{ item.role }})"
+
+    # Les VM sont recréées à chaque campagne, souvent avec les mêmes adresses : sans cela,
+    # la vérification des clés d'hôte (known_hosts de campagne, voir ansible.cfg) bloque.
+    - name: Forget old host keys for these addresses
+      ansible.builtin.known_hosts:
+        path: /tmp/known_hosts_campaign
+        name: "{{ item.ipv4 }}"
+        state: absent
+      loop: "{{ injectors }}"
+      loop_control:
+        label: "{{ item.ipv4 }}"
+
+- name: Prerequisites and project on each injector
+  hosts: injectors
+  gather_facts: false
+  vars:
+    project: "/home/{{ username }}/{{ project_dir }}"
+  tasks:
+    - name: Wait until the VM responds
+      ansible.builtin.wait_for_connection:
+        timeout: 600
+
+    - name: Wait for cloud-init to finish
+      ansible.builtin.command: cloud-init status --wait
+      register: cloud_init_status
+      changed_when: false
+      # 0 = terminé, 2 = terminé avec avertissements récupérables (normal), 1 = erreur
+      failed_when: cloud_init_status.rc not in [0, 2]
+
+    # Connexion par l'IP de inventory.json, puis bascule sur l'IP NetBird pour la suite
+    # (sautée en --check : aucune inscription simulée).
+    - name: NetBird enrollment and switch to NetBird addresses
+      ansible.builtin.import_tasks: tasks/netbird.yml
+      when: netbird_enabled | bool and not ansible_check_mode
+
+    - name: Gather facts (including SSH host keys)
+      ansible.builtin.setup:
+
+    - name: System prerequisites
+      ansible.builtin.import_tasks: tasks/prerequisites.yml
+
+    - name: Project, dependencies and media
+      ansible.builtin.import_tasks: tasks/project.yml
+
+- name: Launch the campaign from the leader
+  hosts: leaders
+  gather_facts: false
+  vars:
+    project: "/home/{{ username }}/{{ project_dir }}"
+    injectors: "{{ hostvars['localhost'].injectors }}"
+    sc_type: "{{ hostvars['localhost'].sc_type }}"
+    sc_total: "{{ hostvars['localhost'].sc_total | int }}"
+    sc_editors: "{{ hostvars['localhost'].sc_editors | int }}"
+    sc_editors_in_call: "{{ hostvars['localhost'].sc_editors_in_call | bool }}"
+  tasks:
+    - name: SSH access from the leader to the followers
+      ansible.builtin.import_tasks: tasks/ssh-access.yml
+
+    - name: Run conductor.sh, fetch results, set status
+      ansible.builtin.import_tasks: tasks/conductor.yml

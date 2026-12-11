@@ -1,0 +1,47 @@
+---
+# Variables Ansible facultatives d'une campagne OVH : copier vers local/ovh-vars.yml
+# et adapter si besoin. Les défauts sont dans ansible/group_vars/all.yml : le cycle
+# tourne sans ce fichier. Utile surtout pour max_browsers_per_vm (2 sur un d2-8).
+# Passer avec -e @$HOME/infrajector/local/ovh-vars.yml, jamais avec proxmox-vars.yml
+# (ses IP privées seraient injoignables depuis OVH).
+# Campagne : -e campaign=test01 (pas dans ce fichier : un -e @fichier après -e campaign l'écraserait).
+# Aucun secret ici (voir en bas).
+
+# Chemins sur la machine qui lance Ansible : local/ du dépôt par défaut.
+# results_dir: /home/<UTILISATEUR>/infrajector/local/results
+# scenarios_dir: /home/<UTILISATEUR>/infrajector/local/scenarios
+# media_source_dir: /home/<UTILISATEUR>/infrajector/local/media
+
+# Projet de test : branche main (dernière version) ou commit validé.
+project_repo: https://github.com/aukfood/nextcloud-user-simulator.git
+project_version: main
+
+# Fichier de scenarios_dir copié sur le leader.
+scenario: scenario.json
+
+# Cibles vérifiées avant conductor.sh (URL vide = non vérifiée).
+check_targets: true
+nextcloud_target_url: https://cloud.example.org/status.php
+hpb_target_url: https://hpb.example.org/api/v1/welcome
+validate_target_certificates: true # false si certificats auto-signés
+
+# Vide : noms résolus par un DNS public. Jamais d'IP privées ici.
+extra_hosts: []
+
+# Nombre max de navigateurs par injecteur (défaut 2 dans group_vars).
+# Adapter à la taille de la VM (~1 vCPU et 1-2 Go par Chromium). 2 pour un d2-8.
+max_browsers_per_vm: 2
+
+# .env du projet sur le leader (Key Store en Semaphore) :
+# env_content: |
+#   GRAFANA_URL=https://grafana.example.org
+#   GRAFANA_TOKEN=
+
+# NetBird (optionnel, défaut false) : inscription des injecteurs par Ansible, puis SSH
+# par les IP NetBird. Setup key seule dans local/netbird-setup-key (mode 600).
+# netbird_enabled: true
+# netbird_management_url: https://netbird.example.net
+# netbird_setup_key_file: /home/<UTILISATEUR>/infrajector/local/netbird-setup-key
+
+# Secrets hors de ce fichier : OS_* dans l'environnement (local/env-ovh).
+# Clé SSH : -e ansible_ssh_private_key_file=~/.ssh/infrajector

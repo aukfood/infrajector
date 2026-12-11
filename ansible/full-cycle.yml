@@ -1,0 +1,377 @@
+---
+# Cycle complet d'une campagne :
+#   1. tofu apply     -> VM + inventory.json
+#   2. run-test.yml   -> prérequis, conductor.sh, résultats
+#   3. tofu destroy   -> uniquement les VM de cette campagne (workspace = campaign)
+# Multi-fournisseur (liste providers) : un apply par fournisseur, inventaires fusionnés
+# en un seul inventory.json, puis un destroy par fournisseur, même après un échec.
+# run-test.yml est lancé comme processus enfant : ainsi, un échec n'empêche pas le destroy.
+# Identifiants par l'environnement (local/env-<provider>). Usage : voir README.md.
+# --check : plan OpenTofu seulement, run-test.yml n'est pas lancé.
+
+- name: Full cycle (create, campaign, destroy)
+  hosts: localhost
+  gather_facts: false
+  vars:
+    # --- Fournisseur ---
+    provider: proxmox               # proxmox ou ovh (proxmox, valeur par défaut)
+    # --- OpenTofu ---
+    tofu_dir: "{{ playbook_dir }}/../tofu/{{ provider }}"
+    # Le module exige un chemin existant : tofu est cherché dans le PATH de la machine Ansible.
+    tofu_binary: "{{ lookup('ansible.builtin.pipe', 'command -v tofu || echo tofu-not-found') }}"
+    # États OpenTofu : un dossier par fournisseur, <racine>-<provider> (ex. tofu-state-proxmox).
+    tofu_state_root: "{{ playbook_dir | dirname }}/local/tofu-state"   # backend local, local/ du dépôt
+    tofu_state_dir_provider: "{{ tofu_state_root }}-{{ provider }}"
+    # Variables d'environnement obligatoires selon le fournisseur.
+    provider_env_vars:
+      proxmox: [PROXMOX_VE_ENDPOINT, PROXMOX_VE_API_TOKEN]
+      ovh: [OS_AUTH_URL, OS_USERNAME, OS_PASSWORD]
+    tofu_var_files: []        # ex. ["/home/<UTILISATEUR>/infrajector/local/proxmox.tfvars"]
+    tofu_vars: {}                 # variables OpenTofu en plus (ex. {"expiration": "AAAAMMJJ"})
+    tofu_delete_workspace: false    # true : supprimer le workspace (vide) après le destroy
+    # --- Multi-fournisseur (facultatif) ---
+    # Liste vide (défaut) : un seul fournisseur, provider + tofu_var_files (comportement d'origine).
+    # Sinon une entrée par fournisseur : name, count (nombre d'injecteurs), var_files
+    # (chemin absolu, ou relatif à la racine du dépôt, ex. local/proxmox.tfvars).
+    # Le PREMIER de la liste porte le leader : changer l'ordre pour le déplacer.
+    # Total des count : de 2 à max_injectors (group_vars/all.yml). Exemple : examples/multi.yml.
+    providers: []
+    # Code ajouté aux noms des VM en multi-fournisseur : inj-<campaign>-<code>-NN.
+    provider_name_codes:
+      proxmox: pve
+      ovh: ovh
+    # --- Campagne ---
+    campaign_playbook: "{{ playbook_dir }}/run-test.yml"
+    ansible_playbook_binary: ansible-playbook
+    keep_on_failure: false          # true : VM gardées après un échec (mise au point)
+    # Variables recopiées vers run-test.yml (valeurs du questionnaire / -e incluses).
+    forwarded_vars:
+      - campaign
+      - access_mode
+      - max_injectors
+      - username
+      - results_dir
+      - scenarios_dir
+      - media_source_dir
+      - scenario
+      - project_repo
+      - project_version
+      - project_dir
+      - max_browsers_per_vm
+      - conductor_delay
+      - start_at
+      - max_duration
+      - accept_incomplete
+      - cleanup
+      - dry_run_only
+      - run_campaign
+      - check_targets
+      - nextcloud_target_url
+      - hpb_target_url
+      - validate_target_certificates
+      - extra_hosts
+      - nodejs_major_version
+      - env_content
+      - netbird_enabled
+      - netbird_management_url
+      - netbird_setup_key_file
+      - netbird_timeout
+      - vmstat_enabled
+      - vmstat_interval
+    extra_forwarded_vars: []
+    # Variables imposées à OpenTofu : mêmes valeurs que côté Ansible, pour que
+    # inventory.json soit écrit là où run-test.yml le lit. Fichier .tfvars.json
+    # lu en dernier (tasks/tofu-provider.yml) : le module place les -var-file après les -var.
+    tofu_forced_vars:
+      campaign: "{{ campaign }}"
+      results_dir: "{{ results_dir }}"
+  tasks:
+    - name: Preflight checks
+      ansible.builtin.assert:
+        that:
+          - campaign is match('^[a-z0-9][a-z0-9-]{1,20}$')
+          - provider in provider_env_vars
+          - lookup('ansible.builtin.env', 'TF_WORKSPACE') in ['', campaign]
+          - tofu_var_files is not string
+        fail_msg: >-
+          Invalid campaign, provider is not proxmox or ovh,
+          TF_WORKSPACE differs from the campaign, or tofu_var_files is not a list.
+        quiet: true
+
+    - name: Multi-provider list (name, count, var_files)
+      vars:
+        counts: "{{ providers | map(attribute='count', default=0) | map('int') | list }}"
+      ansible.builtin.assert:
+        that:
+          - providers is sequence and providers is not string and providers is not mapping
+          - providers | map(attribute='name', default='') | select('in', provider_env_vars) | list | length == providers | length
+          - providers | map(attribute='name') | unique | list | length == providers | length
+          - counts | min >= 1
+          - counts | sum >= 2
+          - counts | sum <= max_injectors | int
+          - providers | map(attribute='var_files', default=[]) | select('string') | list | length == 0
+        fail_msg: >-
+          providers: each entry needs a name (proxmox or ovh, once only), a count >= 1
+          and var_files as a list; total count from 2 to max_injectors ({{ max_injectors }}).
+        quiet: true
+      when: providers | length > 0
+
+    # Règle du mode mixte, isolée dans cette seule tâche (la retirer pour l'assouplir) :
+    # sans NetBird, les IP privées d'un fournisseur ne sont pas joignables depuis un autre.
+    - name: Several providers require NetBird
+      ansible.builtin.assert:
+        that: netbird_enabled | bool
+        fail_msg: "Several providers: add -e netbird_enabled=true (leader -> followers over NetBird)."
+        quiet: true
+      when: providers | length > 1
+
+    # Sans providers : une seule entrée, mêmes noms, mêmes dossiers et même inventory.json
+    # qu'avant. Avec providers : count, leader (1re entrée), code de nom et fichier
+    # d'inventaire propres à chaque fournisseur, passés à OpenTofu (extra_vars).
+    - name: Providers of this cycle
+      ansible.builtin.set_fact:
+        multi_provider: "{{ providers | length > 0 }}"
+        destroy_failed: []
+        cycle_providers: >-
+          {%- set out = [] -%}
+          {%- if providers | length == 0 -%}
+          {%-   set _ = out.append({'name': provider, 'var_files': tofu_var_files, 'tofu_dir': tofu_dir,
+                                    'state_dir': tofu_state_dir_provider, 'extra_vars': {}}) -%}
+          {%- else -%}
+          {%-   for p in providers -%}
+          {%-     set files = [] -%}
+          {%-     for f in p['var_files'] | default([]) -%}
+          {%-       set _ = files.append(f if f is match('/') else (playbook_dir | dirname) ~ '/' ~ f) -%}
+          {%-     endfor -%}
+          {%-     set _ = out.append({'name': p['name'], 'var_files': files,
+                                      'tofu_dir': playbook_dir ~ '/../tofu/' ~ p['name'],
+                                      'state_dir': tofu_state_root ~ '-' ~ p['name'],
+                                      'extra_vars': {'injector_count': p['count'] | int,
+                                                     'leader_enabled': loop.first,
+                                                     'name_code': provider_name_codes[p['name']],
+                                                     'inventory_file': 'inventory-' ~ p['name'] ~ '.json'}}) -%}
+          {%-   endfor -%}
+          {%- endif -%}
+          {{ out }}
+
+    - name: Provider credentials in the environment
+      vars:
+        env_names: "{{ provider_env_vars[item.name] }}"
+        env_lengths: "{{ query('ansible.builtin.env', *env_names) | map('length') | list }}"
+        missing: >-
+          {{ (env_names | zip(env_lengths) | rejectattr(1) | map(attribute=0) | list)
+             + ([] if item.name != 'ovh' or ovh_project_set | bool else ['OS_PROJECT_ID or OS_TENANT_NAME']) }}
+        ovh_project_set: "{{ query('ansible.builtin.env', 'OS_PROJECT_ID', 'OS_TENANT_ID', 'OS_TENANT_NAME', 'OS_PROJECT_NAME') | select | list | length > 0 }}"
+      ansible.builtin.assert:
+        that: missing | length == 0
+        fail_msg: >-
+          {{ item.name }}: missing environment variables ({{ missing | join(', ') }}).
+          Source local/env-proxmox (proxmox) or local/env-ovh (ovh). Values are not displayed.
+        quiet: true
+      loop: "{{ cycle_providers }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Cycle timestamp
+      ansible.builtin.set_fact:
+        cycle_timestamp: "{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}"
+        cycle_failed: false
+        failed_step: ""
+
+    - name: Create and run the campaign
+      block:
+        - name: Campaign results directory
+          ansible.builtin.file:
+            path: "{{ results_dir }}/{{ campaign }}"
+            state: directory
+            mode: "0750"
+
+        - name: Current step
+          ansible.builtin.set_fact:
+            cycle_step: "tofu init + apply"
+
+        # Un fournisseur après l'autre (état <tofu_state_root>-<provider>, workspace = campaign).
+        - name: Tofu init + apply (VMs and inventory), one provider after the other
+          ansible.builtin.include_tasks: tasks/tofu-provider.yml
+          vars:
+            tofu_state: present
+          loop: "{{ cycle_providers }}"
+          loop_control:
+            loop_var: tofu_provider
+            label: "{{ tofu_provider.name }}"
+
+        # Multi-fournisseur : inventory-<provider>.json -> inventory.json (même format,
+        # plus le champ provider), lu tel quel par run-test.yml.
+        - name: Merge the provider inventories
+          when: multi_provider | bool and not ansible_check_mode
+          vars:
+            parts: >-
+              {%- set out = [] -%}
+              {%- for p in cycle_providers -%}
+              {%-   set inv = lookup('ansible.builtin.file', results_dir ~ '/' ~ campaign ~ '/inventory-' ~ p.name ~ '.json') | from_json -%}
+              {%-   set _ = out.append(inv | combine({'injectors': inv.injectors | map('combine', {'provider': p.name}) | list})) -%}
+              {%- endfor -%}
+              {{ out }}
+            merged_injectors: "{{ parts | map(attribute='injectors') | flatten(levels=1) }}"
+            leaders: "{{ merged_injectors | selectattr('role', 'equalto', 'leader') | list }}"
+          block:
+            - name: One leader (first provider), unique names and addresses
+              ansible.builtin.assert:
+                that:
+                  - leaders | length == 1
+                  - leaders[0].provider == cycle_providers[0].name
+                  - merged_injectors | map(attribute='name') | unique | list | length == merged_injectors | length
+                  - merged_injectors | map(attribute='ipv4') | unique | list | length == merged_injectors | length
+                  - parts | map(attribute='campaign') | unique | list == [campaign]
+                  - parts | map(attribute='access_mode') | unique | list | length == 1
+                fail_msg: "Merged inventory: exactly one leader (first provider), unique names and IPv4 addresses expected."
+                quiet: true
+
+            - name: Write the merged inventory.json
+              ansible.builtin.copy:
+                content: >-
+                  {{ parts[0] | combine({'injectors': merged_injectors}) | to_json }}
+                dest: "{{ results_dir }}/{{ campaign }}/inventory.json"
+                mode: "0640"
+
+        - name: Current step
+          ansible.builtin.set_fact:
+            cycle_step: "run-test.yml"
+
+        - name: Values to forward to run-test.yml (defined ones only)
+          vars:
+            names: "{{ forwarded_vars + extra_forwarded_vars }}"
+            values: "{{ query('ansible.builtin.vars', *names, default='__absent__') }}"
+          ansible.builtin.set_fact:
+            campaign_vars: "{{ dict(names | zip(values)) | dict2items | rejectattr('value', 'equalto', '__absent__') | items2dict }}"
+          no_log: true
+
+        - name: Campaign SSH key (-e ansible_ssh_private_key_file or --private-key)
+          ansible.builtin.set_fact:
+            campaign_vars: >-
+              {{ campaign_vars | combine({'ansible_ssh_private_key_file':
+                 ansible_ssh_private_key_file | default(ansible_private_key_file)}) }}
+          when: (ansible_ssh_private_key_file | default(ansible_private_key_file | default(''))) | length > 0
+          no_log: true
+
+        # Fichier temporaire 600 : peut contenir env_content (secrets du Key Store).
+        - name: Temporary campaign variables file
+          ansible.builtin.tempfile:
+            state: file
+            suffix: .json
+          register: campaign_vars_file
+          when: not ansible_check_mode
+
+        - name: Write campaign variables (mode 600)
+          ansible.builtin.copy:
+            content: "{{ campaign_vars | to_json }}"
+            dest: "{{ campaign_vars_file.path }}"
+            mode: "0600"
+          no_log: true
+          when: not ansible_check_mode
+
+        # Le journal complet de run-test.yml est aussi écrit à côté des résultats
+        # (suivi en direct : tail -f sur ce fichier).
+        - name: Run run-test.yml (log in the results directory)
+          ansible.builtin.shell: >-
+            set -o pipefail;
+            {{ ansible_playbook_binary | quote }} {{ campaign_playbook | quote }}
+            -e @{{ campaign_vars_file.path | quote }}
+            2>&1 | tee {{ (results_dir ~ '/' ~ campaign ~ '/full-cycle-' ~ cycle_timestamp ~ '.log') | quote }}
+          args:
+            executable: /bin/bash
+            chdir: "{{ playbook_dir }}"
+          environment:
+            ANSIBLE_CONFIG: "{{ playbook_dir }}/ansible.cfg"
+            ANSIBLE_FORCE_COLOR: "0"
+          register: run_test_result
+          changed_when: true
+          failed_when: false
+          when: not ansible_check_mode
+
+        # Sortie complète, pour l'avoir aussi dans le journal du cycle.
+        - name: Show run-test.yml output
+          ansible.builtin.debug:
+            msg: "{{ run_test_result.stdout_lines }}"
+          when: not ansible_check_mode
+
+        - name: Check run-test.yml exit code
+          ansible.builtin.fail:
+            msg: >-
+              run-test.yml failed (exit {{ run_test_result.rc }}), full log:
+              {{ results_dir }}/{{ campaign }}/full-cycle-{{ cycle_timestamp }}.log
+          when:
+            - not ansible_check_mode
+            - run_test_result.rc != 0
+
+      rescue:
+        - name: Record failure (run-test.yml already fetched whatever existed)
+          ansible.builtin.set_fact:
+            cycle_failed: true
+            failed_step: "{{ cycle_step | default('preparation') }}"
+
+      always:
+        - name: Remove the temporary variables file
+          ansible.builtin.file:
+            path: "{{ campaign_vars_file.path }}"
+            state: absent
+          when: campaign_vars_file.path is defined
+
+    # Chaque fournisseur de la liste, même si son apply n'a pas eu lieu : un échec de
+    # destroy n'arrête pas les autres (tasks/tofu-provider.yml).
+    - name: Destroy campaign VMs, every provider
+      ansible.builtin.include_tasks: tasks/tofu-provider.yml
+      vars:
+        tofu_state: absent
+      loop: "{{ cycle_providers }}"
+      loop_control:
+        loop_var: tofu_provider
+        label: "{{ tofu_provider.name }}"
+      when: not (cycle_failed and keep_on_failure | bool)
+
+    - name: Destroy failed
+      ansible.builtin.fail:
+        msg: >-
+          tofu destroy failed for {{ destroy_failed | map(attribute='name') | join(', ') }}:
+          VMs of campaign {{ campaign }} may still exist (tag campaign-{{ campaign }}).
+          Rerun by hand, for each of them:
+          {% for p in destroy_failed %}
+          [{{ p.name }}] cd {{ p.tofu_dir }} &&
+          tofu init -reconfigure -backend-config=workspace_dir={{ p.state_dir }} &&
+          TF_WORKSPACE={{ campaign }} tofu destroy
+          {% for f in p.var_files %}-var-file={{ f }} {% endfor %}
+          {% for k, v in p.extra_vars.items() %}-var {{ k }}={{ v | string | lower }} {% endfor %}
+          -var results_dir={{ results_dir }}
+          {% endfor %}
+      when: destroy_failed | length > 0
+
+    - name: VMs kept after failure (keep_on_failure=true)
+      ansible.builtin.debug:
+        msg: >-
+          {{ ["Failed at step « " ~ failed_step ~ " »: VMs of campaign " ~ campaign ~ " were KEPT.",
+              "Results and log: " ~ results_dir ~ "/" ~ campaign ~ "/",
+              "1. Fix the issue, then rerun only the Ansible part from " ~ playbook_dir ~ ":",
+              "   ansible-playbook run-test.yml -e campaign=" ~ campaign ~ " [same -e as this cycle]",
+              "2. Then destroy the VMs of each provider (credentials in the environment):"]
+             + destroy_hints
+             + ["No automatic purge yet: destroy them by hand."] }}
+      vars:
+        destroy_hints: >-
+          {%- set out = [] -%}
+          {%- for p in cycle_providers -%}
+          {%-   set _ = out.append("   [" ~ p.name ~ "] cd " ~ p.tofu_dir ~ " && tofu init -reconfigure -backend-config=workspace_dir=" ~ p.state_dir) -%}
+          {%-   set ns = namespace(args='') -%}
+          {%-   for f in p.var_files -%}{%- set ns.args = ns.args ~ ' -var-file=' ~ f -%}{%- endfor -%}
+          {%-   for k, v in p.extra_vars.items() -%}{%- set ns.args = ns.args ~ ' -var ' ~ k ~ '=' ~ (v | string | lower) -%}{%- endfor -%}
+          {%-   set _ = out.append("   TF_WORKSPACE=" ~ campaign ~ " tofu destroy" ~ ns.args ~ " -var results_dir=" ~ results_dir) -%}
+          {%- endfor -%}
+          {{ out }}
+      when: cycle_failed and keep_on_failure | bool
+
+    - name: Cycle status
+      ansible.builtin.fail:
+        msg: >-
+          Cycle failed at step « {{ failed_step }} »
+          ({{ 'VMs kept' if keep_on_failure | bool else 'VMs destroyed' }}).
+          See {{ results_dir }}/{{ campaign }}/.
+      when: cycle_failed

@@ -1,0 +1,21 @@
+---
+# Arrêt de vmstat sur chaque injecteur, succès ou échec du test (always), avant l'archivage.
+# conductor.sh a déjà rapatrié logs/ des followers dans logs/<follower>/ du leader :
+# grâce à stdbuf -oL, cette copie contient tous les relevés jusqu'à la fin du test.
+- name: Stop vmstat on each injector
+  ansible.builtin.shell: |
+    pidfile="{{ project }}/.infrajector-vmstat.pid"
+    if [ -f "$pidfile" ]; then
+      pid=$(cat "$pidfile")
+      if [ -n "$pid" ] && ps -o args= -p "$pid" 2>/dev/null | grep -q '[v]mstat'; then
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+      fi
+      rm -f "$pidfile"
+    fi
+    exit 0
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['injectors'] }}"
+  failed_when: false
+  changed_when: false

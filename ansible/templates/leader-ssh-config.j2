@@ -1,0 +1,14 @@
+# ~/.ssh/config du leader, généré par Ansible (campagne {{ campaign }}).
+# conductor.sh appelle ssh / rsync -e ssh avec les alias ci-dessous : il n'est pas modifié.
+# HostName : IP NetBird si netbird_enabled=true, sinon IP de inventory.json.
+{% for inj in injectors if inj.role == 'follower' %}
+Host {{ inj.name }}
+    HostName {{ inj.ipv4 }}
+    User {{ username }}
+    IdentityFile ~/.ssh/id_conductor
+    IdentitiesOnly yes
+    # Clés d'hôte fournies par Ansible : une clé inconnue est refusée.
+    UserKnownHostsFile ~/.ssh/known_hosts_campaign
+    StrictHostKeyChecking yes
+
+{% endfor %}

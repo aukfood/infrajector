@@ -1,0 +1,370 @@
+---
+# Construit l'image modèle d'injecteur avec Packer, sur la VM de pilotage, depuis Semaphore.
+# Même connexion que launch-full-cycle.yml (bot Teleport, inventaire Semaphore). Les
+# identifiants restent sur la VM (source de local/env-*) : ils ne transitent pas par Semaphore.
+# Ne jamais lancer ce playbook en local sur le serveur Semaphore.
+# Usage : INSTALL.md, section 8.5.
+
+- name: Build the injector template image on the pilot VM
+  hosts: infrajector
+  gather_facts: false
+  become: false
+  vars:
+    # proxmox ou ovh (qemu : build-qemu.sh demande KVM et un import, non géré ici).
+    provider: ""
+    # Dépôt déjà présent sur la VM de pilotage (pas le clone temporaire Semaphore).
+    repo_dir: /srv/data/infrajector
+    # Fichiers sourcés sur la VM, chemins relatifs à repo_dir ou absolus.
+    env_files:
+      - "local/env-{{ provider }}"
+    # Variables Packer du fournisseur (copie de examples/<provider>.pkrvars.hcl).
+    pkrvars_file: "local/{{ provider }}.pkrvars.hcl"
+    # Durée max du build, en secondes.
+    build_timeout: 3600
+    build_poll: 15
+    # Nombre de lignes du journal affichées à la fin.
+    log_lines: 40
+
+  tasks:
+    - name: Refuse to run locally on the Semaphore server
+      ansible.builtin.assert:
+        that:
+          - (ansible_connection | default('ssh')) != 'local'
+          - inventory_hostname not in ['localhost', '127.0.0.1']
+          - (ansible_host | default(inventory_hostname)) not in ['localhost', '127.0.0.1']
+        fail_msg: >-
+          This playbook must SSH to the pilot VM (Teleport bot),
+          never run locally on the Semaphore server.
+        quiet: true
+
+    - name: Provider required
+      ansible.builtin.assert:
+        that:
+          - provider in ['proxmox', 'ovh']
+        fail_msg: "provider is missing or invalid (proxmox or ovh)."
+        quiet: true
+
+    - name: Variable types
+      ansible.builtin.assert:
+        that:
+          - env_files is sequence and env_files is not string
+          - build_timeout | int > 0
+          - build_poll | int > 0
+          - log_lines | int > 0
+        fail_msg: "env_files must be a list; build_timeout, build_poll and log_lines positive integers."
+        quiet: true
+
+    - name: Resolve paths relative to the repository
+      ansible.builtin.set_fact:
+        env_files_abs: >-
+          {{ env_files | map('regex_replace', '^(?!/).+$', repo_dir ~ '/\g<0>') | list }}
+        pkrvars_abs: "{{ pkrvars_file if pkrvars_file.startswith('/') else repo_dir ~ '/' ~ pkrvars_file }}"
+        packer_dir: "{{ repo_dir }}/packer/{{ provider }}"
+
+    - name: Packer directory present
+      ansible.builtin.stat:
+        path: "{{ packer_dir }}"
+      register: packer_dir_stat
+
+    - name: Repository layout
+      ansible.builtin.assert:
+        that: packer_dir_stat.stat.isdir | default(false)
+        fail_msg: "{{ packer_dir }} not found (check repo_dir and provider)."
+        quiet: true
+
+    - name: Required files present
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ env_files_abs + [pkrvars_abs] }}"
+      register: required_files
+
+    - name: Required files exist on the pilot VM
+      ansible.builtin.assert:
+        that: required_files.results | map(attribute='stat.exists') | unique | list == [true]
+        fail_msg: >-
+          Missing on the pilot VM:
+          {{ required_files.results | rejectattr('stat.exists') | map(attribute='item') | list | join(', ') }}.
+        quiet: true
+
+    # Lecture de image_vm_id (défaut 9100) et contrôle en lecture seule via l'API
+    # Proxmox : si le VMID est déjà le modèle étiqueté injecteur-image, le build
+    # le remplacera (--replace-previous). S'il est pris par autre chose, arrêter.
+    - name: Read the Proxmox template VMID
+      ansible.builtin.shell: |
+        set -euo pipefail
+        vmid=$(awk '
+          /^[[:space:]]*image_vm_id[[:space:]]*=/ {
+            sub(/#.*/, "")
+            gsub(/[^0-9]/, "")
+            print
+            exit
+          }' {{ pkrvars_abs | quote }})
+        printf '%s\n' "${vmid:-9100}"
+      args:
+        executable: /bin/bash
+      register: image_vmid_read
+      changed_when: false
+      check_mode: false
+      when: provider == 'proxmox'
+
+    - name: Store the Proxmox template VMID
+      ansible.builtin.set_fact:
+        image_vmid: "{{ image_vmid_read.stdout | default('9100', true) }}"
+        vmid_exists_msg: >-
+          Le modèle {{ image_vmid_read.stdout | default('9100', true) }} existe déjà.
+          Pour le refaire, le supprimer (commande qm destroy {{ image_vmid_read.stdout | default('9100', true) }}
+          sur le nœud, ou interface Proxmox), ou bien choisir un autre VMID dans
+          image_vm_id et template_vm_id (INSTALL 5.5).
+          Le playbook ne le supprime jamais tout seul.
+      when: provider == 'proxmox'
+
+    - name: Check that the Proxmox template VMID is free
+      ansible.builtin.shell: |
+        set -euo pipefail
+        set +o xtrace
+        {% for f in env_files_abs %}
+        . {{ f | quote }} </dev/null
+        {% endfor %}
+        vmid={{ image_vmid | quote }}
+        echo "VMID=${vmid}"
+        if ! [[ "${vmid}" =~ ^[0-9]+$ ]]; then
+          echo "STATUS=error"
+          echo "ERROR: invalid image_vm_id"
+          exit 0
+        fi
+        command -v curl >/dev/null && command -v jq >/dev/null || {
+          echo "STATUS=error"
+          echo "ERROR: curl or jq not found"
+          exit 0
+        }
+        if [ -z "${PROXMOX_VE_ENDPOINT:-}" ] || [ -z "${PROXMOX_VE_API_TOKEN:-}" ]; then
+          echo "STATUS=error"
+          echo "ERROR: PROXMOX_VE_ENDPOINT or PROXMOX_VE_API_TOKEN missing"
+          exit 0
+        fi
+        insecure=$(awk '
+          /^[[:space:]]*proxmox_insecure[[:space:]]*=/ {
+            sub(/#.*/, "")
+            if ($0 ~ /true/) { print "true"; exit }
+          }' {{ pkrvars_abs | quote }})
+        API="${PROXMOX_VE_ENDPOINT%/}/api2/json"
+        # Jeton dans un fichier 600 (comme base-proxmox.sh), pas dans la ligne de commande.
+        auth_header_file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/infrajector-pve-auth.XXXXXX")"
+        trap 'rm -f -- "${auth_header_file}"' EXIT
+        printf 'Authorization: PVEAPIToken=%s\n' "${PROXMOX_VE_API_TOKEN}" >"${auth_header_file}"
+        CURL=(curl -sS --fail-with-body --connect-timeout 15 -H "@${auth_header_file}")
+        if [ "${insecure}" = "true" ] || [ "${PROXMOX_INSECURE:-false}" = "true" ]; then
+          CURL+=(-k)
+        fi
+        if ! rep="$("${CURL[@]}" -G -X GET "${API}/cluster/resources" --data-urlencode "type=vm")"; then
+          echo "STATUS=error"
+          echo "ERROR: API request failed"
+          exit 0
+        fi
+        vm="$(jq -c --argjson id "${vmid}" '.data[]? | select(.vmid == $id)' <<<"${rep}")"
+        if [ -z "${vm}" ] || [ "${vm}" = "null" ]; then
+          echo "STATUS=free"
+          exit 0
+        fi
+        node="$(jq -r '.node // empty' <<<"${vm}")"
+        name="$(jq -r '.name // empty' <<<"${vm}")"
+        tags="$(jq -r '.tags // empty' <<<"${vm}")"
+        template="$(jq -r '.template // 0' <<<"${vm}")"
+        typ="$(jq -r '.type // empty' <<<"${vm}")"
+        if [ -n "${node}" ] && { [ -z "${tags}" ] || [ "${template}" != "1" ]; }; then
+          if cfg="$("${CURL[@]}" -G -X GET "${API}/nodes/${node}/qemu/${vmid}/config")"; then
+            [ -z "${tags}" ] && tags="$(jq -r '.data.tags // empty' <<<"${cfg}")"
+            cfg_tpl="$(jq -r '.data.template // 0' <<<"${cfg}")"
+            [ "${cfg_tpl}" = "1" ] && template=1
+            [ -z "${name}" ] && name="$(jq -r '.data.name // empty' <<<"${cfg}")"
+          fi
+        fi
+        echo "NAME=${name}"
+        case "${name}" in
+          aukfood-*)
+            echo "STATUS=exists"
+            exit 0
+            ;;
+        esac
+        has_tag=false
+        IFS=';' read -r -a tag_arr <<< "${tags}"
+        for t in "${tag_arr[@]}"; do
+          t="${t#"${t%%[![:space:]]*}"}"
+          t="${t%"${t##*[![:space:]]}"}"
+          if [ "${t}" = "injecteur-image" ]; then
+            has_tag=true
+          fi
+        done
+        if [ "${typ}" != "lxc" ] && { [ "${template}" = "1" ] || [ "${template}" = "true" ]; } && ${has_tag}; then
+          echo "STATUS=replaceable"
+        else
+          echo "STATUS=exists"
+        fi
+      args:
+        executable: /bin/bash
+      register: vmid_check
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: provider == 'proxmox'
+
+    - name: Template VMID already in use
+      ansible.builtin.fail:
+        msg: "{{ vmid_exists_msg }}"
+      when:
+        - provider == 'proxmox'
+        - "'STATUS=exists' in (vmid_check.stdout | default(''))"
+
+    - name: Existing injector template will be replaced
+      ansible.builtin.debug:
+        msg: >-
+          VMID {{ image_vmid }} is the injector template (tag injecteur-image);
+          it will be replaced.
+      when:
+        - provider == 'proxmox'
+        - "'STATUS=replaceable' in (vmid_check.stdout | default(''))"
+
+    - name: VMID check skipped
+      ansible.builtin.debug:
+        msg: >-
+          Could not check whether VMID {{ image_vmid }} is free
+          (API or tools). The build will continue.
+      when:
+        - provider == 'proxmox'
+        - "'STATUS=error' in (vmid_check.stdout | default(''))"
+
+    # Lecture seule : exécutée aussi en mode check.
+    - name: Timestamp for the log file
+      ansible.builtin.command: date +%Y%m%d-%H%M%S
+      register: build_stamp
+      changed_when: false
+      check_mode: false
+
+    - name: Resolve the log path
+      ansible.builtin.set_fact:
+        log_dir: "{{ repo_dir }}/local/results/images"
+        log_file: "{{ repo_dir }}/local/results/images/build-{{ provider }}-{{ build_stamp.stdout }}.log"
+
+    - name: Build the Packer command
+      ansible.builtin.set_fact:
+        build_command: |
+          set -euo pipefail
+          set +o xtrace
+          umask 077
+          mkdir -p {{ log_dir | quote }}
+          # Toute la sortie va dans le journal (aucun identifiant n'y est écrit par Packer).
+          exec > {{ log_file | quote }} 2>&1
+          export PACKER_NO_COLOR=1
+          command -v packer >/dev/null || { echo "ERROR: packer not found in PATH" >&2; exit 1; }
+          cd {{ repo_dir | quote }}
+          {% for f in env_files_abs %}
+          . {{ f | quote }} </dev/null
+          {% endfor %}
+          cd {{ packer_dir | quote }}
+          packer init .
+          {% if provider == 'proxmox' %}
+          # Proxmox : toujours build.sh (base, injector, cleanup), jamais « packer build . »
+          # --replace-previous : remplace seulement le modèle étiqueté injecteur-image.
+          ./build.sh --replace-previous {{ pkrvars_abs | quote }}
+          {% else %}
+          # OVH : build.sh construit sous un nom temporaire, puis publie image_name.
+          ./build.sh {{ pkrvars_abs | quote }}
+          {% endif %}
+
+    - name: Show the command that would run
+      ansible.builtin.debug:
+        msg:
+          - "Would run on the pilot VM (credentials sourced, not printed):"
+          - "{{ build_command.splitlines() }}"
+      when: ansible_check_mode
+
+    - name: Run Packer on the pilot VM
+      ansible.builtin.shell: "{{ build_command }}"
+      args:
+        executable: /bin/bash
+      async: "{{ build_timeout | int }}"
+      poll: "{{ build_poll | int }}"
+      register: build_result
+      changed_when: true
+      failed_when: false
+      when: not ansible_check_mode
+
+    - name: Read the end of the build log
+      ansible.builtin.command:
+        cmd: "tail -n {{ log_lines | int }} {{ log_file | quote }}"
+      register: build_log_tail
+      changed_when: false
+      failed_when: false
+      when: not ansible_check_mode
+
+    - name: Show the end of the build log
+      ansible.builtin.debug:
+        msg: "{{ build_log_tail.stdout_lines | default([]) }}"
+      when: not ansible_check_mode
+
+    - name: Look for an existing VMID in the Packer log
+      ansible.builtin.command:
+        cmd: grep -Ei 'already exists|already exist' {{ log_file | quote }}
+      register: vmid_in_log
+      changed_when: false
+      failed_when: false
+      when:
+        - not ansible_check_mode
+        - provider == 'proxmox'
+        - (build_result.rc | default(1) | int) != 0
+
+    - name: Template VMID already in use (from the Packer log)
+      ansible.builtin.fail:
+        msg: "{{ vmid_exists_msg }}"
+      when:
+        - not ansible_check_mode
+        - provider == 'proxmox'
+        - (build_result.rc | default(1) | int) != 0
+        - (vmid_in_log.rc | default(1) | int) == 0
+
+    - name: Check Packer exit code
+      ansible.builtin.fail:
+        msg: >-
+          Packer build failed (exit {{ build_result.rc | default('timeout') }})
+          on the pilot VM. Log: {{ log_file }}
+      when:
+        - not ansible_check_mode
+        - (build_result.rc | default(1) | int) != 0
+
+    # Lignes de Packer qui donnent le nom et l'identifiant de l'image ou du modèle créé.
+    - name: Find the created image in the log
+      ansible.builtin.command:
+        cmd: >-
+          grep -E 'Image published: |Creating the image: |An image was created: |A template was created: '
+          {{ log_file | quote }}
+      register: created_lines
+      changed_when: false
+      failed_when: false
+      when: not ansible_check_mode
+
+    - name: Extract the image name and identifier
+      ansible.builtin.set_fact:
+        image_name_built: >-
+          {{ (created_lines.stdout | regex_search('Image published: (\S+)', '\1') | default([], true) | first)
+             | default(created_lines.stdout | regex_search('Creating the image: (\S+)', '\1') | default([], true) | first, true)
+             | default('', true) }}
+        artifact_id: >-
+          {{ (created_lines.stdout | regex_search('(?:An image|A template) was created: (\S+)', '\1') | default([], true) | first) | default('', true) }}
+      when: not ansible_check_mode
+
+    - name: Created image (OVH)
+      ansible.builtin.debug:
+        msg: "Image created: {{ image_name_built }} (id {{ artifact_id }})"
+      when:
+        - not ansible_check_mode
+        - provider == 'ovh'
+        - image_name_built is match('^[A-Za-z0-9._-]+$')
+
+    - name: Created template (Proxmox)
+      ansible.builtin.debug:
+        msg: >-
+          Template created: VMID {{ artifact_id }}. template_vm_id (OpenTofu) points to
+          this VMID, nothing to update.
+      when:
+        - not ansible_check_mode
+        - provider == 'proxmox'

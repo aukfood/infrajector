@@ -1,0 +1,209 @@
+---
+# Lance le cycle complet sur la VM de pilotage, depuis Semaphore.
+# Semaphore se connecte à la VM par SSH (bot Teleport, inventaire Semaphore)
+# et y exécute full-cycle.yml. Les identifiants restent sur la VM
+# (source de local/env-*) : ils ne transitent pas par Semaphore.
+# Ne jamais lancer ce playbook en local sur le serveur Semaphore.
+# Inventaire d'exemple : examples/semaphore-inventory.ini.example. Usage : INSTALL.md, section 8.
+
+- name: Launch full cycle on the pilot VM
+  hosts: infrajector
+  gather_facts: false
+  become: false
+  vars:
+    # Dépôt déjà présent sur la VM de pilotage (pas le clone temporaire Semaphore).
+    repo_dir: /srv/data/infrajector
+    # Obligatoire, même format que full-cycle.yml (minuscules, chiffres, tirets).
+    campaign: ""
+    run_campaign: false
+    keep_on_failure: false
+    # git pull --ff-only dans repo_dir avant le cycle (dépôt déjà configuré sur la VM).
+    git_pull: false
+    # Fichiers sourcés sur la VM, chemins relatifs à repo_dir ou absolus.
+    env_files:
+      - local/env-proxmox
+      - local/env-ovh
+    # Fichiers -e @… passés à full-cycle.yml (ex. local/multi.yml).
+    extra_var_files:
+      - local/multi.yml
+    netbird_enabled: false
+    netbird_management_url: ""
+    # Clé de campagne SUR la VM (injecteurs), pas la connexion Semaphore → VM.
+    injector_ssh_private_key_file: ~/.ssh/infrajector
+    # Autres -e transmis à full-cycle.yml (dict).
+    extra_cycle_vars: {}
+    # Durée max d'attente du cycle, en secondes (création + campagne + destruction).
+    cycle_timeout: 21600
+    cycle_poll: 15
+
+  tasks:
+    - name: Refuse to run locally on the Semaphore server
+      ansible.builtin.assert:
+        that:
+          - (ansible_connection | default('ssh')) != 'local'
+          - inventory_hostname not in ['localhost', '127.0.0.1']
+          - (ansible_host | default(inventory_hostname)) not in ['localhost', '127.0.0.1']
+        fail_msg: >-
+          This playbook must SSH to the pilot VM (Teleport bot),
+          never run locally on the Semaphore server.
+        quiet: true
+
+    - name: Campaign identifier required
+      ansible.builtin.assert:
+        that:
+          - campaign is match('^[a-z0-9][a-z0-9-]{1,20}$')
+        fail_msg: >-
+          campaign is missing or invalid (lowercase, digits and hyphens,
+          2 to 21 characters).
+        quiet: true
+
+    - name: NetBird URL required when enabled
+      ansible.builtin.assert:
+        that:
+          - netbird_management_url is match('^https?://')
+        fail_msg: "netbird_enabled=true: set netbird_management_url (https://...)."
+        quiet: true
+      when: netbird_enabled | bool
+
+    - name: Variable file lists
+      ansible.builtin.assert:
+        that:
+          - env_files is sequence and env_files is not string
+          - extra_var_files is sequence and extra_var_files is not string
+          - extra_cycle_vars is mapping
+        fail_msg: "env_files and extra_var_files must be lists; extra_cycle_vars a dict."
+        quiet: true
+
+    - name: Resolve paths relative to the repository
+      ansible.builtin.set_fact:
+        env_files_abs: >-
+          {{ env_files | map('regex_replace', '^(?!/).+$', repo_dir ~ '/\g<0>') | list }}
+        extra_var_files_abs: >-
+          {{ extra_var_files | map('regex_replace', '^(?!/).+$', repo_dir ~ '/\g<0>') | list }}
+
+    - name: Full-cycle playbook present
+      ansible.builtin.stat:
+        path: "{{ repo_dir }}/ansible/full-cycle.yml"
+      register: cycle_playbook_stat
+
+    - name: Repository layout
+      ansible.builtin.assert:
+        that: cycle_playbook_stat.stat.exists
+        fail_msg: >-
+          full-cycle.yml not found at {{ repo_dir }}/ansible/full-cycle.yml
+          (check repo_dir).
+        quiet: true
+
+    - name: Env and extra-var files present
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ env_files_abs + extra_var_files_abs }}"
+      register: required_files
+
+    - name: Required files exist on the pilot VM
+      ansible.builtin.assert:
+        that: required_files.results | map(attribute='stat.exists') | unique | list == [true]
+        fail_msg: >-
+          Missing on the pilot VM:
+          {{ required_files.results | rejectattr('stat.exists') | map(attribute='item') | list | join(', ') }}.
+        quiet: true
+
+    - name: Update the repository (ff-only)  # noqa: command-instead-of-module
+      ansible.builtin.command:
+        cmd: git pull --ff-only
+        chdir: "{{ repo_dir }}"
+      register: git_pull_result
+      changed_when: >-
+        'Already up to date' not in git_pull_result.stdout
+        and 'Already up-to-date' not in git_pull_result.stdout
+      when:
+        - git_pull | bool
+        - not ansible_check_mode
+
+    - name: Build the full-cycle command
+      ansible.builtin.set_fact:
+        cycle_command: |
+          set -euo pipefail
+          set +o xtrace
+          cd {{ repo_dir | quote }}
+          {% for f in env_files_abs %}
+          . {{ f | quote }} </dev/null
+          {% endfor %}
+          # Journal complet du cycle (création, test, suppression), suivi par tail -f.
+          cycle_log={{ (repo_dir ~ '/local/results/' ~ campaign) | quote }}/cycle-$(date +%Y%m%d-%H%M%S).log
+          mkdir -p "$(dirname "$cycle_log")"
+          echo "Cycle log: $cycle_log"
+          cd ansible
+          injector_key={{ injector_ssh_private_key_file | quote }}
+          injector_key="${injector_key/#\~/$HOME}"
+          {
+          ansible-playbook full-cycle.yml \
+          {% for f in extra_var_files_abs %}
+            -e @{{ f | quote }} \
+          {% endfor %}
+            -e campaign={{ campaign | quote }} \
+            -e run_campaign={{ (run_campaign | bool | lower) | quote }} \
+            -e keep_on_failure={{ (keep_on_failure | bool | lower) | quote }} \
+            -e ansible_ssh_private_key_file="$injector_key"{% if netbird_enabled | bool %} \
+            -e netbird_enabled=true \
+            -e netbird_management_url={{ netbird_management_url | quote }}{% endif %}{% for key, value in extra_cycle_vars.items() %} \
+            -e {{ ({key: value} | to_json) | quote }}{% endfor %}
+
+          } 2>&1 | tee "$cycle_log"
+
+    - name: Show the command that would run
+      ansible.builtin.debug:
+        msg:
+          - "Would run on the pilot VM (credentials sourced, not printed):"
+          - "{{ cycle_command.splitlines() }}"
+      when: ansible_check_mode
+
+    - name: Run full-cycle.yml on the pilot VM
+      ansible.builtin.shell: "{{ cycle_command }}"
+      args:
+        executable: /bin/bash
+      async: "{{ cycle_timeout | int }}"
+      poll: "{{ cycle_poll | int }}"
+      register: cycle_result
+      changed_when: true
+      failed_when: false
+      when: not ansible_check_mode
+
+    - name: Show full-cycle output
+      ansible.builtin.debug:
+        msg: "{{ (cycle_result.stdout_lines | default([]))[-80:] }}"
+      when: not ansible_check_mode
+
+    # Le journal complet de full-cycle se termine par la destruction : le bilan
+    # du test n'est pas dans ces 80 dernières lignes. Le relire depuis les résultats.
+    - name: Read test summary from the results directory
+      ansible.builtin.slurp:
+        src: "{{ repo_dir }}/local/results/{{ campaign }}/test-summary.txt"
+      register: test_summary_file
+      failed_when: false
+      when: not ansible_check_mode
+
+    - name: Show test summary
+      vars:
+        fallback:
+          - "No test summary (campaign not run or file missing)."
+        raw: "{{ test_summary_file.content | default('') | b64decode }}"
+      ansible.builtin.debug:
+        msg: "{{ raw.splitlines() if raw | length > 0 else fallback }}"
+      when: not ansible_check_mode
+
+    - name: Check full-cycle exit code
+      ansible.builtin.fail:
+        msg: >-
+          full-cycle.yml failed (exit {{ cycle_result.rc | default('timeout') }})
+          on the pilot VM. Full cycle log:
+          {{ repo_dir }}/local/results/{{ campaign }}/cycle-*.log
+          (test part only: full-cycle-*.log)
+          {% if cycle_result.stderr | default('') | length > 0 %}
+
+          stderr (last lines):
+          {{ (cycle_result.stderr_lines | default([]))[-20:] | join('\n') }}
+          {% endif %}
+      when:
+        - not ansible_check_mode
+        - (cycle_result.rc | default(1) | int) != 0

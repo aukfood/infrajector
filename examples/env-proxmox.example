@@ -1,0 +1,29 @@
+# À copier vers local/env-proxmox (chmod 600), puis sourcer. Ne jamais versionner les vraies valeurs.
+export PROXMOX_VE_ENDPOINT="https://pve.example.org:8006/"
+export PROXMOX_VE_API_TOKEN='tofu@pve!infrajector=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'
+# Ou jeton fourni dans un fichier à côté de celui-ci (local/proxmox-token, chmod 600,
+# une ligne utilisateur@royaume!nom=secret), à la place de la ligne ci-dessus :
+#   export PROXMOX_VE_API_TOKEN="$(cat "$(dirname "${BASH_SOURCE[0]}")/proxmox-token")"
+# full-cycle.yml choisit le workspace d'après -e campaign : TF_WORKSPACE doit
+# rester non défini.
+unset TF_WORKSPACE
+# Jeton saisi interactivement (il n'apparaît pas à l'écran), à la place de
+# l'export PROXMOX_VE_API_TOKEN ci-dessus :
+#   read -rsp "Token Proxmox : " PROXMOX_VE_API_TOKEN && echo
+#   export PROXMOX_VE_API_TOKEN
+
+# Import du qcow2 neutre vers Proxmox (packer/import-proxmox.sh).
+# PVE_SSH_HOST doit être le nœud qui hébergera le modèle (celui de PVE_NODE),
+# joignable en SSH avec un compte autorisé à qm et pvesh (souvent root).
+export PVE_SSH_HOST="pve.example.org"     # adresse seule, sans root@ (le script l'ajoute)
+# export PVE_SSH_USER="root"            # défaut : root
+# export PVE_SSH_PORT="22"
+# export PVE_SSH_KEY="$HOME/.ssh/infrajector"  # facultatif si le fichier de config SSH suffit
+export PVE_NODE="pve1"
+# export PVE_VMID="9100"                # défaut : 9100 (template_vm_id d'OpenTofu)
+# export PVE_STORAGE="local-lvm"        # disque du modèle (disk_datastore)
+# export PVE_IMPORT_STORAGE="local"     # stockage fichier avec le contenu « import »
+# export PVE_BRIDGE="vmbr0"
+# export PVE_VLAN="20"                  # facultatif
+# export PVE_IMPORT_PATH="/var/lib/vz/import"  # seulement si la détection du chemin échoue
+

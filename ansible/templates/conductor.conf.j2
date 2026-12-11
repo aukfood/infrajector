@@ -1,0 +1,23 @@
+# conductor.conf généré par Ansible pour la campagne {{ campaign }} : ne pas modifier.
+# Scénario : type {{ sc_type }}, {{ sc_total }} utilisateur(s) en appel, {{ sc_editors }} éditeur(s).
+# Une ligne par PC : machine dossier USER_FROM USER_TO [EDITOR_FROM EDITOR_TO]
+{% macro span(start, total, n, i) -%}
+{%- set base = total // n -%}
+{%- set remainder = total % n -%}
+{%- set size = base + (1 if i < remainder else 0) -%}
+{%- set first = start + i * base + ([i, remainder] | min) -%}
+{%- if size > 0 -%}{{ first }} {{ first + size - 1 }}{%- else -%}- -{%- endif -%}
+{%- endmacro %}
+{% set n = injectors | length %}
+{% for inj in injectors %}
+{%   set i = loop.index0 %}
+{%   set machine = 'leader' if inj.role == 'leader' else inj.name %}
+{%   set folder = '-' if inj.role == 'leader' else project_dir %}
+{%   if sc_type == 'office' %}
+{{ '%-24s %-28s - -   %s' | format(machine, folder, span(1, sc_editors, n, i)) }}
+{%   elif sc_type == 'mixed' and not sc_editors_in_call %}
+{{ '%-24s %-28s %s   %s' | format(machine, folder, span(1, sc_total, n, i), span(sc_total + 1, sc_editors, n, i)) }}
+{%   else %}
+{{ '%-24s %-28s %s' | format(machine, folder, span(1, sc_total, n, i)) }}
+{%   endif %}
+{% endfor %}

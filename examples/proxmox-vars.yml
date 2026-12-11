@@ -1,0 +1,51 @@
+---
+# Variables Ansible facultatives d'une campagne Proxmox : copier vers local/proxmox-vars.yml
+# et adapter si besoin (cibles, NetBird, extra_hosts). Les défauts sont dans
+# ansible/group_vars/all.yml : le cycle tourne sans ce fichier.
+# Passer avec -e @$HOME/infrajector/local/proxmox-vars.yml.
+# Campagne : -e campaign=test01 (pas dans ce fichier : un -e @fichier après -e campaign l'écraserait).
+# Aucun secret ici (voir en bas).
+
+# Chemins sur la machine qui lance Ansible : local/ du dépôt par défaut.
+# results_dir: /home/<UTILISATEUR>/infrajector/local/results
+# scenarios_dir: /home/<UTILISATEUR>/infrajector/local/scenarios
+# media_source_dir: /home/<UTILISATEUR>/infrajector/local/media
+
+# Projet de test : branche main (dernière version) ou commit validé.
+project_repo: https://github.com/aukfood/nextcloud-user-simulator.git
+project_version: main
+
+# Fichier de scenarios_dir copié sur le leader.
+scenario: scenario.json
+
+# Nombre max de navigateurs par injecteur (défaut 2). Adapter à la taille de la VM
+# (~1 vCPU et 1-2 Go par Chromium).
+max_browsers_per_vm: 2
+
+# Cibles vérifiées avant conductor.sh (URL vide = non vérifiée).
+check_targets: true
+nextcloud_target_url: https://cloud.example.org/status.php
+hpb_target_url: https://hpb.example.org/api/v1/welcome
+validate_target_certificates: true # false si certificats auto-signés
+
+# Vide : noms résolus par le DNS. Sinon, entrées écrites dans /etc/hosts des injecteurs :
+# extra_hosts:
+#   - name: cloud.example.org
+#     ip: 192.0.2.10
+#   - name: hpb.example.org
+#     ip: 192.0.2.11
+extra_hosts: []
+
+# .env du projet sur le leader (Key Store en Semaphore) :
+# env_content: |
+#   GRAFANA_URL=https://grafana.example.org
+#   GRAFANA_TOKEN=
+
+# NetBird (optionnel, défaut false) : inscription des injecteurs par Ansible, puis SSH
+# par les IP NetBird. Setup key seule dans local/netbird-setup-key (mode 600).
+# netbird_enabled: true
+# netbird_management_url: https://netbird.example.net
+# netbird_setup_key_file: /home/<UTILISATEUR>/infrajector/local/netbird-setup-key
+
+# Secrets hors de ce fichier : PROXMOX_VE_* dans l'environnement (local/env-proxmox).
+# Clé SSH : -e ansible_ssh_private_key_file=~/.ssh/infrajector

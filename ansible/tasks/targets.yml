@@ -1,0 +1,60 @@
+---
+# Exécuté sur le leader, uniquement juste avant le vrai lancement de conductor.sh
+# (après le end_host de conductor.yml : donc hors --check, hors
+# dry_run_only, et seulement si run_campaign=true).
+- name: Check that Nextcloud responds
+  when:
+    - check_targets | bool
+    - (nextcloud_target_url | default('') | trim | length) > 0
+  block:
+    - name: Query Nextcloud status.php
+      ansible.builtin.uri:
+        url: "{{ nextcloud_target_url }}"
+        method: GET
+        return_content: true
+        status_code: 200
+        validate_certs: "{{ validate_target_certificates | bool }}"
+      register: nextcloud_check
+      retries: 5
+      delay: 10
+      until: >-
+        nextcloud_check is succeeded
+        and nextcloud_check.status | default(0) == 200
+        and (nextcloud_check.json.installed | default(false) | bool)
+        and not (nextcloud_check.json.maintenance | default(true) | bool)
+      changed_when: false
+  rescue:
+    - name: Nextcloud unreachable or out of service
+      ansible.builtin.fail:
+        msg: >-
+          Nextcloud is not responding correctly at {{ nextcloud_target_url }}
+          (JSON with installed=true and maintenance=false expected).
+          The Nextcloud VM is probably down, in maintenance,
+          or unreachable from the leader.
+
+- name: Check that the HPB responds
+  when:
+    - check_targets | bool
+    - (hpb_target_url | default('') | trim | length) > 0
+  block:
+    - name: Query the HPB signaling welcome endpoint
+      ansible.builtin.uri:
+        url: "{{ hpb_target_url }}"
+        method: GET
+        return_content: true
+        status_code: 200
+        validate_certs: "{{ validate_target_certificates | bool }}"
+      register: hpb_check
+      retries: 5
+      delay: 10
+      until: >-
+        hpb_check is succeeded
+        and hpb_check.status | default(0) == 200
+      changed_when: false
+  rescue:
+    - name: HPB unreachable or out of service
+      ansible.builtin.fail:
+        msg: >-
+          The HPB is not responding correctly at {{ hpb_target_url }}
+          (HTTP 200 expected on the signaling /api/v1/welcome endpoint).
+          The HPB VM is probably down or unreachable from the leader.

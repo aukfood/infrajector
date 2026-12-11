@@ -1,0 +1,126 @@
+---
+# Paquets système (root). Node.js vient de NodeSource (version majeure
+# nodejs_major_version), pas du paquet Debian : voir plus bas.
+# Horloge : systemd-timesyncd, déjà présent dans l'image cloud Debian (pas de chrony).
+- name: System packages
+  become: true
+  ansible.builtin.apt:
+    name: [git, rsync, procps, util-linux, systemd-timesyncd, ca-certificates, gnupg]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+# --- Node.js par NodeSource (dépôt deb822, clé dans /etc/apt/keyrings) ---
+# Le paquet nodejs de NodeSource contient npm et entre en conflit avec le paquet
+# npm de Debian : on retire ce dernier s'il est présent (VM préparée par un ancien
+# playbook, ou modèle qui l'aurait déjà).
+- name: Remove the Debian npm package (conflicts with NodeSource nodejs)
+  become: true
+  ansible.builtin.apt:
+    name: npm
+    state: absent
+
+- name: APT keyrings directory
+  become: true
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: NodeSource signing key
+  become: true
+  ansible.builtin.get_url:
+    url: "{{ nodesource_key_url }}"
+    dest: /etc/apt/keyrings/nodesource.asc
+    mode: "0644"
+    force: false
+  register: nodesource_key
+
+# La clé téléchargée doit avoir l'empreinte attendue (sinon : on s'arrête).
+- name: Verify the NodeSource key fingerprint
+  ansible.builtin.command: gpg --show-keys --with-colons /etc/apt/keyrings/nodesource.asc
+  register: nodesource_fingerprint
+  changed_when: false
+  failed_when: >-
+    nodesource_fingerprint.rc != 0 or
+    ('fpr:::::::::' ~ (nodesource_key_fingerprint | replace(' ', '') | upper) ~ ':') not in nodesource_fingerprint.stdout
+  when: not ansible_check_mode
+
+- name: NodeSource repository (deb822 format)
+  become: true
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/nodesource.sources
+    mode: "0644"
+    content: |
+      # Géré par Ansible (infrajector)
+      Types: deb
+      URIs: https://deb.nodesource.com/node_{{ nodejs_major_version }}.x
+      Suites: nodistro
+      Components: main
+      Architectures: {{ 'arm64' if ansible_facts.architecture == 'aarch64' else 'amd64' }}
+      Signed-By: /etc/apt/keyrings/nodesource.asc
+  register: nodesource_repo
+
+# Priorité au dépôt NodeSource pour nodejs, même si Debian proposait une version
+# de numéro supérieur.
+- name: APT preference for NodeSource nodejs
+  become: true
+  ansible.builtin.copy:
+    dest: /etc/apt/preferences.d/nodesource
+    mode: "0644"
+    content: |
+      Package: nodejs
+      Pin: origin deb.nodesource.com
+      Pin-Priority: 600
+  register: nodesource_pin
+
+# Rafraîchir l'index APT juste après l'ajout du dépôt : sans cela, cache_valid_time
+# considère l'index (mis à jour par « System packages ») comme récent et apt installe
+# le nodejs de Debian, sans npm.
+- name: Update the APT index with the NodeSource repository
+  become: true
+  ansible.builtin.apt:
+    update_cache: true
+  when: nodesource_repo is changed or nodesource_key is changed or nodesource_pin is changed
+
+# state: latest pour remplacer un nodejs Debian déjà installé par celui de
+# NodeSource (priorité 600) ; la version reste dans la branche node_<N>.x.
+- name: NodeSource Node.js, npm included, version {{ nodejs_major_version }}  # noqa: package-latest
+  become: true
+  ansible.builtin.apt:
+    name: nodejs
+    state: latest
+
+# En --check, les paquets ne sont pas réellement installés : on saute les tâches qui en dépendent.
+- name: Clock synchronized (NTP)
+  become: true
+  ansible.builtin.service:
+    name: systemd-timesyncd
+    state: started
+    enabled: true
+  when: not ansible_check_mode
+
+- name: Check the Node.js major version and that npm is present
+  ansible.builtin.shell: node -p "process.versions.node.split('.')[0]" && npm --version >/dev/null
+  register: node_major
+  changed_when: false
+  failed_when: node_major.rc != 0 or (node_major.stdout_lines | first | default('0') | int) != (nodejs_major_version | int)
+  when: not ansible_check_mode
+
+# Résolution de noms des cibles (Nextcloud, HPB, …) sans DNS : une ligne par
+# entrée, idempotente (la ligne existante pour ce nom est mise à jour).
+- name: Add extra hosts to /etc/hosts
+  become: true
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '^[0-9a-fA-F:.]+[ \t]+{{ item.name | regex_escape }}([ \t].*)?$'
+    line: "{{ item.ip }} {{ item.name }}"
+    state: present
+  loop: "{{ extra_hosts | default([]) }}"
+  loop_control:
+    label: "{{ item.name }} ({{ item.ip }})"
+  when:
+    - item.name is defined
+    - item.name | length > 0
+    - item.ip is defined
+    - item.ip | length > 0

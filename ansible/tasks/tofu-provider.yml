@@ -1,0 +1,139 @@
+---
+# Un fournisseur de la campagne : tofu init puis apply (tofu_state=present) ou destroy (absent).
+# Variables : tofu_provider (une entrée de cycle_providers, voir full-cycle.yml), tofu_state.
+# Destroy : un échec est noté dans destroy_failed, sans arrêter les autres fournisseurs.
+
+- name: "OpenTofu for one provider ({{ tofu_provider.name }})"
+  block:
+    - name: "OpenTofu state directory ({{ tofu_provider.name }})"
+      ansible.builtin.file:
+        path: "{{ tofu_provider.state_dir }}"
+        state: directory
+        mode: "0700"
+      check_mode: false
+
+    # tofu_forced_vars (campaign, results_dir) en dernier : le module place les
+    # -var-file après les -var, donc un .tfvars utilisateur l'emporterait.
+    - name: "Temporary file for forced OpenTofu variables ({{ tofu_provider.name }})"
+      ansible.builtin.tempfile:
+        suffix: .tfvars.json
+      register: tofu_forced_file
+      check_mode: false
+
+    - name: "Write forced OpenTofu variables ({{ tofu_provider.name }})"
+      ansible.builtin.copy:
+        content: "{{ tofu_forced_vars | to_json }}"
+        dest: "{{ tofu_forced_file.path }}"
+        mode: "0600"
+      check_mode: false
+
+    # Le module lance `tofu init` avec TF_WORKSPACE déjà égal à la campagne :
+    # cela échoue si le workspace n'existe pas encore (backend déjà initialisé).
+    # Init d'abord avec TF_WORKSPACE=default, puis créer le workspace s'il manque
+    # (tofu workspace new refuse TF_WORKSPACE s'il diffère du nom créé).
+    - name: "OpenTofu init with the default workspace ({{ tofu_provider.name }})"
+      ansible.builtin.command:
+        argv:
+          - "{{ tofu_binary }}"
+          - init
+          - -input=false
+          - -no-color
+          - -reconfigure
+          - "-backend-config=workspace_dir={{ tofu_provider.state_dir }}"
+        chdir: "{{ tofu_provider.tofu_dir }}"
+      environment:
+        TF_WORKSPACE: default
+      changed_when: false
+      check_mode: false
+
+    - name: "List OpenTofu workspaces ({{ tofu_provider.name }})"
+      ansible.builtin.command:
+        argv:
+          - "{{ tofu_binary }}"
+          - workspace
+          - list
+          - -no-color
+        chdir: "{{ tofu_provider.tofu_dir }}"
+      environment:
+        TF_WORKSPACE: default
+      register: tofu_workspaces
+      changed_when: false
+      check_mode: false
+
+    - name: "Create the campaign workspace if missing ({{ tofu_provider.name }})"
+      ansible.builtin.command:
+        argv:
+          - "{{ tofu_binary }}"
+          - workspace
+          - new
+          - "{{ campaign }}"
+        chdir: "{{ tofu_provider.tofu_dir }}"
+      environment:
+        TF_WORKSPACE: "{{ campaign }}"
+      when: >-
+        campaign not in (
+          tofu_workspaces.stdout_lines
+          | map('regex_replace', '^[* ]+', '')
+          | map('trim')
+          | select()
+          | list
+        )
+      changed_when: true
+      check_mode: false
+
+    # init (backend local, workspace_dir du fournisseur) puis apply dans le
+    # workspace de la campagne (créé ci-dessus s'il n'existait pas).
+    - name: "Tofu init + apply ({{ tofu_provider.name }})"
+      community.general.terraform:
+        binary_path: "{{ tofu_binary }}"
+        project_path: "{{ tofu_provider.tofu_dir }}"
+        workspace: "{{ campaign }}"
+        variables_files: "{{ tofu_provider.var_files + [tofu_forced_file.path] }}"
+        variables: "{{ tofu_vars | combine(tofu_provider.extra_vars, tofu_forced_vars) }}"
+        complex_vars: true
+        force_init: true
+        init_reconfigure: true
+        backend_config:
+          workspace_dir: "{{ tofu_provider.state_dir }}"
+        state: present
+      register: tofu_apply
+      when: tofu_state == 'present'
+
+    - name: "Injectors created ({{ tofu_provider.name }})"
+      ansible.builtin.debug:
+        msg: "{{ tofu_apply.outputs.injectors.value | default('(no injectors output: --check?)') }}"
+      when: tofu_state == 'present'
+
+    # Multi-fournisseur : init refait ici, car le destroy d'un fournisseur dont l'apply n'a pas
+    # eu lieu (échec plus tôt) doit fonctionner ; workspace vide : rien n'est détruit.
+    # Un seul fournisseur : pas de nouvel init dans le module (comportement d'origine).
+    # Le workspace est créé plus haut s'il manque, pour que force_init n'échoue pas.
+    - name: "Tofu destroy, this campaign workspace only ({{ tofu_provider.name }})"
+      when: tofu_state == 'absent'
+      block:
+        - name: "Tofu destroy ({{ tofu_provider.name }})"
+          community.general.terraform:
+            binary_path: "{{ tofu_binary }}"
+            project_path: "{{ tofu_provider.tofu_dir }}"
+            workspace: "{{ campaign }}"
+            variables_files: "{{ tofu_provider.var_files + [tofu_forced_file.path] }}"
+            variables: "{{ tofu_vars | combine(tofu_provider.extra_vars, tofu_forced_vars) }}"
+            complex_vars: true
+            force_init: "{{ multi_provider | bool }}"
+            init_reconfigure: true
+            backend_config:
+              workspace_dir: "{{ tofu_provider.state_dir }}"
+            state: absent
+            purge_workspace: "{{ tofu_delete_workspace | bool }}"
+      rescue:
+        - name: "Record the failed destroy ({{ tofu_provider.name }})"
+          ansible.builtin.set_fact:
+            destroy_failed: "{{ destroy_failed + [tofu_provider] }}"
+
+  always:
+    - name: "Remove the forced OpenTofu variables file ({{ tofu_provider.name }})"
+      ansible.builtin.file:
+        path: "{{ tofu_forced_file.path }}"
+        state: absent
+      when: tofu_forced_file is defined and tofu_forced_file.path is defined
+      check_mode: false

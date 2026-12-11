@@ -1,0 +1,28 @@
+---
+# Lancé sur chaque injecteur (delegate_to) juste avant conductor.sh.
+# setsid : vmstat a son propre groupe de processus, arrêté ensuite par vmstat-stop.yml.
+# stdbuf -oL : chaque ligne est écrite tout de suite. conductor.sh rapatrie les journaux
+# des followers à la fin du test, quelques secondes avant que Ansible n'arrête vmstat.
+# vmstat absent : message seulement, le test continue.
+- name: Start vmstat on each injector
+  ansible.builtin.shell: |
+    set -u
+    out="logs/vmstat-{{ item }}.log"
+    pidfile="{{ project }}/.infrajector-vmstat.pid"
+    mkdir -p logs
+    rm -f "$pidfile"
+    if ! command -v vmstat >/dev/null 2>&1; then
+      echo "vmstat not found (procps), injector load not recorded" > "$out"
+      exit 0
+    fi
+    if command -v stdbuf >/dev/null 2>&1; then line_buffered="stdbuf -oL"; else line_buffered=""; fi
+    # shellcheck disable=SC2086
+    setsid nohup $line_buffered vmstat -n -t {{ vmstat_interval | int }} > "$out" 2>&1 < /dev/null &
+    echo $! > "$pidfile"
+  args:
+    chdir: "{{ project }}"
+    executable: /bin/bash
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['injectors'] }}"
+  failed_when: false
+  changed_when: true

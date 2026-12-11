@@ -1,0 +1,8 @@
+# Inutile en général : préférer « tofu init -backend-config=workspace_dir=... » (voir procédure).
+# Exemple de fichier d'override PERSONNEL (non versionné, voir .gitignore), à copier en
+# tofu/proxmox/local-override.tf si l'on veut fixer l'emplacement de l'état sans option à l'init.
+terraform {
+  backend "local" {
+    workspace_dir = "/home/<UTILISATEUR>/infrajector/local/tofu-state-proxmox"
+  }
+}

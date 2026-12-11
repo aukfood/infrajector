@@ -1,0 +1,53 @@
+---
+# Tout est fait avec l'utilisateur non root, sauf les dépendances système de Chromium.
+# En --check, git, node et npm ne sont pas réellement installés (tâche « Paquets
+# système » simulée) : les tâches qui en ont besoin sont sautées.
+- name: Clone the project at the requested version (same commit on every PC)
+  ansible.builtin.git:
+    repo: "{{ project_repo }}"
+    dest: "{{ project }}"
+    version: "{{ project_version }}"
+    force: false
+  # Dépôt privé (à venir) : jeton fourni hors Git (Key Store Semaphore), jamais écrit dans l'URL.
+  when: not ansible_check_mode
+
+- name: Install npm dependencies
+  ansible.builtin.command: npm ci
+  args:
+    chdir: "{{ project }}"
+    creates: "{{ project }}/node_modules/playwright"
+  when: not ansible_check_mode
+
+- name: Playwright Chromium
+  ansible.builtin.command: npx playwright install chromium
+  args:
+    chdir: "{{ project }}"
+  register: pw
+  changed_when: "'Downloading' in pw.stdout"
+  when: not ansible_check_mode
+
+- name: Chromium system dependencies (root)
+  become: true
+  ansible.builtin.command: npx playwright install-deps chromium
+  args:
+    chdir: "{{ project }}"
+  register: pwdeps
+  changed_when: "'0 newly installed' not in pwdeps.stdout"
+  when: not ansible_check_mode
+
+# Médias copiés sur TOUS les PC par Ansible (en parallèle), donc conductor.sh est
+# lancé sans --media ; il vérifie quand même leur empreinte.
+# Dossier source absent sur la machine Ansible : copie sautée, avec un avertissement.
+- name: Media from permanent storage
+  ansible.builtin.copy:
+    src: "{{ media_source_dir }}/"
+    dest: "{{ project }}/media/"
+    mode: "0644"
+  when:
+    - not ansible_check_mode
+    - media_source_dir is directory
+
+- name: Warn if media was not copied
+  ansible.builtin.debug:
+    msg: "WARNING: {{ media_source_dir }} not found on the Ansible machine, media was not copied."
+  when: media_source_dir is not directory

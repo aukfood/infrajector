@@ -1,0 +1,42 @@
+# Valeurs réelles, état, images, résultats (ne JAMAIS versionner)
+local/
+
+# OpenTofu (les .terraform.lock.hcl SONT versionnés)
+*.tfvars
+!examples/ovh.tfvars
+!examples/proxmox.tfvars
+!examples/cluster.tfvars
+*_override.tf
+*-override.tf
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfstate.d/
+*.plan
+crash.log
+
+# Packer
+*.pkrvars.hcl
+!examples/ovh.pkrvars.hcl
+!examples/proxmox.pkrvars.hcl
+!examples/qemu.pkrvars.hcl
+packer_cache/
+packer/*/manifest.json
+packer/qemu/output/
+
+# Secrets et identifiants (ne JAMAIS versionner)
+env
+*.env
+env-*
+!examples/*.example
+id_*
+*.pem
+*.key
+
+# Images disque
+*.qcow2
+*.qcow2.sha256
+*.raw
+
+# Divers
+*.retry

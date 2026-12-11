@@ -1,0 +1,113 @@
+---
+# Inscription NetBird d'un injecteur (netbird_enabled=true), puis bascule sur son IP NetBird.
+# - Ansible arrive d'abord par l'IP de inventory.json (IP locale).
+# - netbird up avec la setup key de netbird_setup_key_file (machine Ansible), passée par
+#   l'environnement (NB_SETUP_KEY) : ni sur la ligne de commande, ni dans un fichier, ni
+#   affichée (no_log).
+# - Ensuite tout passe par l'IP NetBird : Ansible, known_hosts (machine Ansible et leader),
+#   ~/.ssh/config du leader, donc conductor.sh.
+# Seul SSH (22) passe par NetBird : aucun ping. DNS NetBird désactivé : IP uniquement.
+# Pair ephemeral : supprimé par NetBird après la destruction de la VM (rien au destroy).
+
+- name: NetBird agent present in the injector image
+  ansible.builtin.command: netbird version
+  register: netbird_version
+  changed_when: false
+  failed_when: false
+
+- name: Fail if the NetBird agent is missing
+  ansible.builtin.fail:
+    msg: "netbird not found on {{ inventory_hostname }}: rebuild the injector image (install_netbird = true)."
+  when: netbird_version.rc != 0
+
+# Service désactivé dans l'image : démarré ici seulement.
+- name: NetBird service started
+  become: true
+  ansible.builtin.systemd_service:
+    name: netbird
+    state: started
+
+- name: NetBird enrollment (setup key never displayed)
+  become: true
+  ansible.builtin.command:
+    argv: [netbird, up, --management-url, "{{ netbird_management_url }}"]
+  environment:
+    NB_SETUP_KEY: "{{ lookup('ansible.builtin.file', netbird_setup_key_file) | trim }}"
+  register: netbird_up
+  changed_when: true
+  failed_when: false
+  no_log: true
+
+# Message d'erreur de netbird seul (il ne contient pas la setup key).
+- name: Fail if the enrollment failed
+  ansible.builtin.fail:
+    msg: "netbird up failed (rc {{ netbird_up.rc }}): {{ netbird_up.stderr_lines[-5:] | default([]) }}"
+  when: netbird_up.rc != 0
+
+- name: NetBird IPv4 of the injector
+  become: true
+  ansible.builtin.command: netbird status --ipv4
+  register: netbird_status
+  changed_when: false
+  retries: "{{ (netbird_timeout | int / 5) | round(0, 'ceil') | int }}"
+  delay: 5
+  until: netbird_status.rc == 0 and (netbird_status.stdout | trim) is match('^[0-9]+(\.[0-9]+){3}(/[0-9]+)?$')
+
+- name: Host key of the injector (read through the local address)
+  ansible.builtin.slurp:
+    src: /etc/ssh/ssh_host_ed25519_key.pub
+  register: netbird_host_key
+
+- name: NetBird address and host key
+  ansible.builtin.set_fact:
+    netbird_ipv4: "{{ netbird_status.stdout | trim | regex_replace('/.*$', '') }}"
+    netbird_host_key_line: "{{ (netbird_host_key.content | b64decode).split()[:2] | join(' ') }}"
+
+# NetBird peut redonner une IP déjà vue (ancien pair supprimé) : remplacer toute ancienne
+# clé pour cette IP par celle lue ci-dessus. throttle 1 : un seul écrivain du fichier.
+- name: Forget an old host key for the NetBird address (control node)
+  ansible.builtin.known_hosts:
+    path: /tmp/known_hosts_campaign
+    name: "{{ netbird_ipv4 }}"
+    state: absent
+  delegate_to: localhost
+  throttle: 1
+
+- name: Register the host key under the NetBird address (control node)
+  ansible.builtin.known_hosts:
+    path: /tmp/known_hosts_campaign
+    name: "{{ netbird_ipv4 }}"
+    key: "{{ netbird_ipv4 }} {{ netbird_host_key_line }}"
+    state: present
+  delegate_to: localhost
+  throttle: 1
+
+- name: Switch Ansible to the NetBird address
+  ansible.builtin.set_fact:
+    local_ipv4: "{{ ansible_host }}"
+    ansible_host: "{{ netbird_ipv4 }}"
+
+# Connexion SSH réelle (pas de ping ICMP, bloqué par NetBird).
+- name: Wait for SSH through NetBird
+  ansible.builtin.wait_for_connection:
+    timeout: "{{ netbird_timeout | int }}"
+
+# Liste des injecteurs sur localhost (utilisée par le leader : ~/.ssh/config, known_hosts)
+# avec l'IP NetBird ; l'IP locale reste dans local_ipv4.
+- name: Injector list on NetBird addresses
+  vars:
+    netbird_injectors: >-
+      {%- set out = [] -%}
+      {%- for inj in hostvars['localhost'].injectors -%}
+      {%-   set _ = out.append(inj | combine({'ipv4': hostvars[inj.name].netbird_ipv4, 'local_ipv4': inj.ipv4})) -%}
+      {%- endfor -%}
+      {{ out }}
+  ansible.builtin.set_fact:
+    injectors: "{{ netbird_injectors }}"
+  delegate_to: localhost
+  delegate_facts: true
+  run_once: true
+
+- name: NetBird addresses
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }}: {{ local_ipv4 }} -> {{ netbird_ipv4 }} (NetBird)"

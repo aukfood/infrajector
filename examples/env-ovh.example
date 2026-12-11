@@ -1,0 +1,20 @@
+# À copier vers local/env-ovh (chmod 600), puis sourcer : source ~/infrajector/local/env-ovh
+# Même contenu que le fichier openrc d'OVH (Manager > Public Cloud > Users & Roles >
+# utilisateur > « Télécharger le fichier OpenStack RC », version v3). Placeholders seulement.
+export OS_AUTH_URL="https://auth.cloud.ovh.net/v3"
+export OS_IDENTITY_API_VERSION=3
+export OS_USER_DOMAIN_NAME="Default"
+export OS_PROJECT_DOMAIN_NAME="Default"
+export OS_PROJECT_ID="0123456789abcdef0123456789abcdef"   # = OS_TENANT_ID du fichier openrc
+export OS_TENANT_NAME="0000000000000000"                  # facultatif si OS_PROJECT_ID est donné
+export OS_USERNAME="user-XXXXXXXXXXXX"
+export OS_REGION_NAME="GRA9"
+# Mot de passe saisi au moment du source (il n'apparaît ni à l'écran ni dans le fichier).
+# Plus tard : lu dans Passbolt (go-passbolt-cli) au lieu d'être tapé.
+if [ -z "${OS_PASSWORD:-}" ]; then
+  read -rsp "Mot de passe OpenStack OVH (${OS_USERNAME}) : " OS_PASSWORD && echo
+  export OS_PASSWORD
+fi
+# full-cycle.yml choisit le workspace d'après -e campaign : TF_WORKSPACE doit
+# rester non défini.
+unset TF_WORKSPACE

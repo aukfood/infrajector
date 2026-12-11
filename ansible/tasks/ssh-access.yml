@@ -1,0 +1,48 @@
+---
+# Clé éphémère générée SUR le leader (la clé privée ne quitte jamais la VM et disparaît
+# avec elle). Le known_hosts du leader est rempli avec les clés d'hôte des
+# followers déjà collectées par Ansible (pas de ssh-keyscan).
+# Adresse = ansible_host : IP NetBird si netbird_enabled=true (tasks/netbird.yml).
+# En --check, la clé n'est pas réellement créée : les tâches qui la lisent ou s'en
+# servent sont sautées ; known_hosts et ~/.ssh/config sont simulés (visibles avec --diff).
+- name: Ephemeral SSH key on the leader
+  ansible.builtin.command: ssh-keygen -q -t ed25519 -N "" -C "conductor-{{ campaign }}" -f ~/.ssh/id_conductor
+  args:
+    creates: ~/.ssh/id_conductor
+
+- name: Read the public key
+  ansible.builtin.slurp:
+    src: ~/.ssh/id_conductor.pub
+  register: leader_key
+  when: not ansible_check_mode
+
+- name: Authorize the leader key on the followers
+  ansible.builtin.lineinfile:
+    path: ~/.ssh/authorized_keys
+    line: "{{ leader_key.content | b64decode | trim }}"
+    create: true
+    mode: "0600"
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['followers'] }}"
+  when: not ansible_check_mode
+
+- name: Leader known_hosts file with follower host keys
+  ansible.builtin.copy:
+    dest: ~/.ssh/known_hosts_campaign
+    mode: "0644"
+    content: |
+      {% for h in groups['followers'] %}
+      {{ h }},{{ hostvars[h].ansible_host }} ssh-ed25519 {{ hostvars[h].ansible_facts['ssh_host_key_ed25519_public'] }}
+      {% endfor %}
+
+- name: Leader ~/.ssh/config (follower aliases)
+  ansible.builtin.template:
+    src: leader-ssh-config.j2
+    dest: ~/.ssh/config
+    mode: "0600"
+
+- name: SSH BatchMode test, as conductor.sh does
+  ansible.builtin.command: ssh -o BatchMode=yes -o ConnectTimeout=10 {{ item }} true
+  loop: "{{ groups['followers'] }}"
+  changed_when: false
+  when: not ansible_check_mode

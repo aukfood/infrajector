@@ -1,0 +1,73 @@
+---
+# Valeurs par défaut, remplacées par les -e de la commande (ou, à terme, par Semaphore).
+campaign: ""                         # obligatoire, identique à celle d'OpenTofu
+access_mode: ssh_direct               # seule valeur possible (SSH direct par clé)
+username: injector
+# Chemins sur la machine Ansible : local/ du dépôt par défaut.
+results_dir: "{{ playbook_dir | dirname }}/local/results"
+scenarios_dir: "{{ playbook_dir | dirname }}/local/scenarios"
+media_source_dir: "{{ playbook_dir | dirname }}/local/media"
+scenario: scenario.json              # nom du fichier dans scenarios_dir
+
+project_repo: https://github.com/aukfood/nextcloud-user-simulator.git
+project_version: main                 # branche ou commit : même version sur tous les PC
+project_dir: nextcloud-user-simulator   # relatif au $HOME de l'utilisateur
+
+# Node.js installé depuis NodeSource (dépôt deb822, clé dans /etc/apt/keyrings).
+nodejs_major_version: 22           # 20, 22, 24… (branche node_<N>.x du dépôt)
+nodesource_key_url: https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key
+# Empreinte de la clé de signature NodeSource (vérifiée après téléchargement).
+nodesource_key_fingerprint: 6F71F525282841EEDAF851B42F59B5F99B1BE0B4
+
+# Nombre total d'injecteurs d'une campagne, tous fournisseurs confondus : de 2 à max_injectors.
+# Garde-fou contre une faute de frappe (VM facturées chez OVH). conductor.sh a été testé avec 2 ou 3 PC.
+max_injectors: 10
+
+# Nombre max de navigateurs par injecteur (défaut 2). Adapter à la taille de la VM
+# (~1 vCPU et 1-2 Go par Chromium).
+max_browsers_per_vm: 2
+
+conductor_delay: 180                           # --delay de conductor.sh
+start_at: ""                         # --start-at, avec fuseau ; vide = calcul par conductor.sh
+max_duration: 3600                      # secondes, au-delà : arrêt propre (SIGTERM) de conductor.sh
+accept_incomplete: false            # true : code 2 = tâche Semaphore réussie avec avertissement
+cleanup: true                      # false = --no-cleanup
+dry_run_only: false        # true = s'arrêter après conductor.sh --dry-run
+run_campaign: true                # false = tout préparer (prérequis, projet, accès SSH,
+                                     # conductor.conf, --dry-run) SANS lancer conductor.sh
+
+# Vérification des cibles juste avant le vrai lancement de conductor.sh
+# (ignorée en --check, si dry_run_only=true, ou si run_campaign=false).
+# Une URL vide : cette cible n'est pas testée. Les tests partent du leader,
+# car ce sont les injecteurs qui doivent joindre Nextcloud et le HPB.
+check_targets: true                 # false = ne tester ni Nextcloud ni le HPB
+nextcloud_target_url: ""               # ex. https://cloud.example.org/status.php
+hpb_target_url: ""                     # ex. https://hpb.example.org/api/v1/welcome
+                                      # (endpoint standard du signaling nextcloud-spreed-signaling)
+validate_target_certificates: true       # false si certificats auto-signés
+
+# Entrées ajoutées dans /etc/hosts de tous les injecteurs (prérequis, donc
+# aussi avec run_campaign=false). Utile quand le DNS ne résout pas les cibles.
+# Exemple :
+# extra_hosts:
+#   - name: cloud.example.org
+#     ip: 192.0.2.10
+extra_hosts: []
+
+# --- NetBird (optionnel) ---
+# true : chaque injecteur est inscrit par Ansible (agent de l'image modèle d'injecteur,
+# setup key réutilisable et ephemeral), puis Ansible, known_hosts, ~/.ssh/config du leader
+# et conductor.conf passent sur les IP NetBird. Seul SSH (22) passe par NetBird.
+# false : comportement d'origine (IP de inventory.json).
+netbird_enabled: false
+netbird_management_url: ""             # ex. https://netbird.example.net
+# Fichier sur la machine Ansible (hors Git, mode 600) : la setup key seule, jamais affichée.
+netbird_setup_key_file: "{{ playbook_dir | dirname }}/local/netbird-setup-key"
+netbird_timeout: 120                    # secondes : attente de l'IP NetBird puis du SSH
+
+# --- Charge des injecteurs (vmstat) ---
+# true : vmstat tourne en arrière-plan sur chaque injecteur pendant le test et écrit
+# logs/vmstat-<injecteur>.log, rapatrié dans l'archive des résultats.
+# procps (vmstat) est ajouté aux paquets système des prérequis.
+vmstat_enabled: true
+vmstat_interval: 5                     # secondes entre deux relevés

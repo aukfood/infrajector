@@ -1,0 +1,206 @@
+---
+# Prépare la VM de pilotage et de construction (Debian 13) : Ansible, OpenTofu,
+# Packer, QEMU, client OpenStack, dossiers de données (local/ du dépôt par défaut).
+# Ne pose aucun secret, n'installe pas Semaphore.
+#
+# Sur la VM :
+# ansible-playbook -i 'localhost,' -c local control-node.yml -e control_node_user=semaphore
+
+- name: Control / build node (Debian 13)
+  hosts: all
+  become: true
+  gather_facts: true
+  vars:
+    # Compte qui lance les tâches (Semaphore ou un compte local) : doit déjà exister.
+    control_node_user: semaphore
+    # Racine des données persistantes (mêmes chemins que full-cycle.yml / group_vars) :
+    # local/ du dépôt par défaut. Autre dossier (ex. /srv/infrajector pour Semaphore) : -e data_root=...
+    data_root: "{{ playbook_dir | dirname }}/local"
+    data_dirs:
+      - { path: results, mode: "0750" }
+      - { path: scenarios, mode: "0750" }
+      - { path: media, mode: "0750" }
+      - { path: images, mode: "0750" }
+      - { path: tofu-state-proxmox, mode: "0700" }
+      - { path: tofu-state-ovh, mode: "0700" }
+    # Empreintes des clés des dépôts (à revérifier en cas de rotation).
+    opentofu_key_url: https://packages.opentofu.org/opentofu/tofu/gpgkey
+    opentofu_key_fingerprint: F4AF70F66EAC4337EEECC97407D3DFCD4C61499F
+    hashicorp_key_url: https://apt.releases.hashicorp.com/gpg
+    hashicorp_key_fingerprint: D55C0D1AC78A8D8126CB631CFC9CA96ACA026560
+    base_packages:
+      - ca-certificates
+      - curl
+      - gnupg
+      - python3-debian             # requis par le module deb822_repository
+      - ansible-core
+      - git
+      - jq
+      - rsync
+      - openssh-client             # ssh, scp, ssh-keygen (Ansible, import-proxmox.sh, build-qemu.sh)
+      - python3                    # import-proxmox.sh
+      - python3-openstackclient    # import-openstack.sh (commande openstack)
+      - qemu-system-x86            # qemu-system-x86_64 (build-qemu.sh)
+      - qemu-utils                 # qemu-img
+      - xorriso                    # CD cidata NoCloud créé par Packer
+    repo_packages:
+      - tofu
+      - packer
+    ansible_requirements: "{{ playbook_dir }}/requirements.yml"
+    # Dossier de collections lu par défaut par ansible-core (tous les comptes).
+    collections_path: /usr/share/ansible/collections
+
+  tasks:
+    - name: Debian 13 only
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'Debian'
+          - ansible_facts['distribution_major_version'] == '13'
+        fail_msg: "This playbook targets Debian 13 (trixie)."
+        quiet: true
+
+    - name: Look up the control node user
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ control_node_user }}"
+        fail_key: false
+
+    - name: Control node user must already exist
+      ansible.builtin.assert:
+        that: getent_passwd[control_node_user] is not none
+        fail_msg: >-
+          User {{ control_node_user }} does not exist. Create it first (or install
+          Semaphore), or pass -e control_node_user=<account>.
+        quiet: true
+
+    - name: Base packages (Debian repositories)
+      ansible.builtin.apt:
+        name: "{{ base_packages }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: APT keyrings directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download repository signing keys
+      ansible.builtin.get_url:
+        url: "{{ item.url }}"
+        dest: "/etc/apt/keyrings/{{ item.name }}.asc"
+        mode: "0644"
+      loop:
+        - { name: opentofu, url: "{{ opentofu_key_url }}" }
+        - { name: hashicorp, url: "{{ hashicorp_key_url }}" }
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Read key fingerprints
+      ansible.builtin.command: gpg --show-keys --with-colons /etc/apt/keyrings/{{ item }}.asc
+      loop: [opentofu, hashicorp]
+      register: key_info
+      changed_when: false
+      check_mode: false
+
+    - name: Check key fingerprints
+      ansible.builtin.assert:
+        that: ('fpr:::::::::' ~ item.1 ~ ':') in item.0.stdout
+        fail_msg: "Unexpected signing key in /etc/apt/keyrings/{{ item.0.item }}.asc"
+        quiet: true
+      loop: "{{ key_info.results | zip([opentofu_key_fingerprint, hashicorp_key_fingerprint]) | list }}"
+      loop_control:
+        label: "{{ item.0.item }}"
+
+    # Dépôt officiel OpenTofu (doc OpenTofu, installation .deb) : suite « any ».
+    - name: OpenTofu repository
+      ansible.builtin.deb822_repository:
+        name: opentofu
+        types: [deb]
+        uris: https://packages.opentofu.org/opentofu/tofu/any/
+        suites: [any]
+        components: [main]
+        signed_by: /etc/apt/keyrings/opentofu.asc
+      register: repo_opentofu
+
+    # Dépôt HashiCorp (Packer) pour Debian 13.
+    - name: HashiCorp repository
+      ansible.builtin.deb822_repository:
+        name: hashicorp
+        types: [deb]
+        uris: https://apt.releases.hashicorp.com
+        suites: ["{{ ansible_facts['distribution_release'] }}"]
+        components: [main]
+        signed_by: /etc/apt/keyrings/hashicorp.asc
+      register: repo_hashicorp
+
+    - name: OpenTofu and Packer
+      ansible.builtin.apt:
+        name: "{{ repo_packages }}"
+        state: present
+        update_cache: "{{ repo_opentofu is changed or repo_hashicorp is changed }}"
+
+    # Collection community.general (module terraform utilisé par full-cycle.yml).
+    - name: Copy Ansible requirements
+      ansible.builtin.copy:
+        src: "{{ ansible_requirements }}"
+        dest: /etc/ansible-requirements-infrajector.yml
+        mode: "0644"
+
+    - name: Ansible collections (requirements.yml)
+      ansible.builtin.command: >-
+        ansible-galaxy collection install
+        -r /etc/ansible-requirements-infrajector.yml
+        -p {{ collections_path }}
+      register: galaxy
+      changed_when: "'Installing' in galaxy.stdout"
+
+    # Accès à /dev/kvm pour Packer QEMU (effectif à la prochaine connexion du compte,
+    # ou au redémarrage du service Semaphore).
+    - name: Control node user in group kvm
+      ansible.builtin.user:
+        name: "{{ control_node_user }}"
+        groups: [kvm]
+        append: true
+
+    - name: Data directories
+      ansible.builtin.file:
+        path: "{{ data_root }}/{{ item.path }}"
+        state: directory
+        owner: "{{ control_node_user }}"
+        group: "{{ control_node_user }}"
+        mode: "{{ item.mode }}"
+      loop: "{{ [{'path': '', 'mode': '0750'}] + data_dirs }}"
+      loop_control:
+        label: "{{ data_root }}/{{ item.path }}"
+
+    # Simple vérification : la virtualisation imbriquée se règle sur le Proxmox
+    # (CPU type host + nested sur le nœud), pas depuis cette VM.
+    - name: Is /dev/kvm present?
+      ansible.builtin.stat:
+        path: /dev/kvm
+      register: dev_kvm
+
+    - name: Nested virtualization status
+      ansible.builtin.debug:
+        msg: >-
+          {{ '/dev/kvm present: Packer can use KVM.' if dev_kvm.stat.exists else
+             'WARNING: /dev/kvm missing. On Proxmox: qm set <vmid> --cpu host, nested
+             enabled on the node, then stop/start the VM. Otherwise build-qemu.sh --tcg (very slow).' }}
+
+    - name: Installed versions
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - tofu version
+        - packer version
+        - ansible --version
+        - qemu-system-x86_64 --version
+        - openstack --version
+      register: versions
+      changed_when: false
+      check_mode: false
+
+    - name: Show versions
+      ansible.builtin.debug:
+        msg: "{{ versions.results | map(attribute='stdout') | map('split', '\n') | map('first') | list }}"

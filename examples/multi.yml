@@ -1,0 +1,15 @@
+---
+# Campagne multi-fournisseur : à copier vers local/multi.yml, puis
+# ansible-playbook full-cycle.yml -e @../local/multi.yml -e netbird_enabled=true ...
+# - Le PREMIER fournisseur de la liste porte le leader (changer l'ordre pour le déplacer).
+# - count : nombre d'injecteurs du fournisseur ; total de 2 à max_injectors (défaut 10).
+# - var_files : les .tfvars habituels (chemin absolu ou relatif à la racine du dépôt).
+# - NetBird obligatoire dès 2 fournisseurs : netbird_enabled=true (en -e ou dans les variables Semaphore).
+providers:
+  - name: proxmox
+    count: 1
+    var_files: [local/proxmox.tfvars]
+    # var_files: [local/proxmox.tfvars, local/cluster.tfvars] # avec l'option cluster
+  - name: ovh
+    count: 1
+    var_files: [local/ovh.tfvars]

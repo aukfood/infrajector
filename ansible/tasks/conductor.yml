@@ -1,0 +1,216 @@
+---
+# En --check, le projet n'existe pas encore sur une VM neuve (clonage simulé) : les
+# fichiers ne sont écrits (simulés) que si le dossier du projet existe déjà. Le contenu
+# de conductor.conf est de toute façon affiché, pour vérification.
+- name: Does the project directory exist?
+  ansible.builtin.stat:
+    path: "{{ project }}"
+  register: project_stat
+
+- name: Copy scenario.json (mode 600)
+  ansible.builtin.copy:
+    src: "{{ scenarios_dir }}/{{ scenario }}"
+    dest: "{{ project }}/scenario.json"
+    mode: "0600"
+  no_log: true
+  when: project_stat.stat.isdir | default(false)
+
+- name: Write .env (mode 600)
+  ansible.builtin.copy:
+    dest: "{{ project }}/.env"
+    mode: "0600"
+    content: "{{ env_content | default('') }}"   # ex. GRAFANA_URL, GRAFANA_TOKEN
+  no_log: true
+  when: project_stat.stat.isdir | default(false)
+
+- name: Generate conductor.conf from the inventory
+  ansible.builtin.template:
+    src: conductor.conf.j2
+    dest: "{{ project }}/conductor.conf"
+    mode: "0644"
+  when: project_stat.stat.isdir | default(false)
+
+- name: Display conductor.conf
+  ansible.builtin.debug:
+    msg: "{{ lookup('ansible.builtin.template', 'conductor.conf.j2').splitlines() }}"
+
+# « bash conductor.sh » : le fichier n'a pas le bit exécutable dans le dépôt (mode 100644).
+# --dry-run : conductor.sh affiche les commandes sans rien lancer, copier ni ouvrir de SSH.
+- name: Dry run (--dry-run)
+  ansible.builtin.command: bash conductor.sh --dry-run --delay {{ conductor_delay }}
+  args:
+    chdir: "{{ project }}"
+  register: dry_run
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Dry-run output
+  ansible.builtin.debug:
+    var: dry_run.stdout_lines
+  when: not ansible_check_mode
+
+# Préparation seule (-e run_campaign=false), vérification seule
+# (-e dry_run_only=true) ou --check : on s'arrête ici, conductor.sh n'est
+# PAS lancé et aucun test de charge n'a lieu.
+- name: Stop before launching the campaign
+  ansible.builtin.meta: end_host
+  when: ansible_check_mode or (dry_run_only | bool) or not (run_campaign | bool)
+
+# À partir d'ici : vrai lancement uniquement. Le leader interroge Nextcloud et
+# le HPB (ce sont les injecteurs qui doivent les joindre).
+- name: Check that Nextcloud and the HPB respond
+  ansible.builtin.import_tasks: tasks/targets.yml
+
+- name: Results archive name (timestamped, does not overwrite previous campaigns)
+  ansible.builtin.set_fact:
+    results_archive: "results-{{ campaign }}-{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}.tgz"
+
+- name: Campaign
+  block:
+    # Charge de chaque injecteur pendant le test (logs/vmstat-<injecteur>.log).
+    - name: Start vmstat on the injectors
+      ansible.builtin.include_tasks: tasks/vmstat-start.yml
+      when: vmstat_enabled | bool
+
+    # timeout envoie SIGTERM : conductor.sh arrête alors leader et followers et
+    # rapatrie les journaux (trap). Un arrêt par l'async d'Ansible serait un SIGKILL.
+    - name: Run conductor.sh (asynchronous)
+      ansible.builtin.shell: >-
+        mkdir -p logs &&
+        timeout --signal=TERM --kill-after=120 {{ max_duration }}
+        bash conductor.sh --delay {{ conductor_delay }}
+        {{ ('--start-at ' ~ (start_at | quote)) if start_at | length > 0 else '' }}
+        {{ '' if cleanup | bool else '--no-cleanup' }}
+        > logs/conductor.out 2>&1
+      args:
+        chdir: "{{ project }}"
+      async: "{{ max_duration | int + 600 }}"
+      poll: 30
+      register: run_conductor
+      failed_when: false
+      changed_when: true
+
+  always:
+    - name: Stop vmstat on the injectors
+      ansible.builtin.include_tasks: tasks/vmstat-stop.yml
+      when: vmstat_enabled | bool
+
+    - name: Archive logs/ and artifacts/ (followers included, fetched by conductor.sh)
+      ansible.builtin.command: tar czf /tmp/{{ results_archive }} logs artifacts # noqa: command-instead-of-module
+      args:
+        chdir: "{{ project }}"
+      failed_when: false
+      changed_when: true
+
+    - name: Copy results to the permanent results directory
+      ansible.builtin.fetch:
+        src: /tmp/{{ results_archive }}
+        dest: "{{ results_dir }}/{{ campaign }}/"
+        flat: true
+      register: fetched
+      failed_when: false
+
+    - name: Remove the temporary archive from the leader once fetched
+      ansible.builtin.file:
+        path: /tmp/{{ results_archive }}
+        state: absent
+      when: fetched is succeeded and not (fetched.failed | default(false))
+
+- name: Check conductor.sh exit code
+  ansible.builtin.set_fact:
+    conductor_exit_code: "{{ run_conductor.rc | default(-1) }}"
+
+# Bilan du test dans la sortie Ansible (succès ou échec), aussi écrit
+# dans le dossier des résultats pour Semaphore.
+- name: Collect test summary lines
+  ansible.builtin.shell: |
+    set +e
+    set -o pipefail
+    outfile=/tmp/infrajector-test-summary-{{ campaign }}.txt
+    pattern='ÉCHEC|Bilan|code [0-9]|pas dans l|essai|quitté|PHASE end'
+    {
+      echo "===== TEST SUMMARY ====="
+      {
+        [ -f logs/conductor.out ] && cat logs/conductor.out
+        find logs -maxdepth 1 -type f ! -name 'conductor.out' ! -name '*.json' ! -name '*.jsonl' -print0 2>/dev/null | sort -z | xargs -0 -r cat
+        find logs -mindepth 2 -type f ! -name '*.json' ! -name '*.jsonl' -print0 2>/dev/null | sort -z | xargs -0 -r cat
+      } 2>/dev/null | grep -E -- "$pattern" | grep -v '^{' | awk '
+        NF && !seen[$0]++ { lines[++n] = $0 }
+        END {
+          if (n == 0) { print "No test summary lines found."; exit }
+          limit = 60
+          if (n <= limit) { for (i = 1; i <= n; i++) print lines[i]; exit }
+          for (i = 1; i <= 50; i++) print lines[i]
+          print "... (" (n - 60) " more lines omitted) ..."
+          for (i = n - 9; i <= n; i++) print lines[i]
+        }'
+      # Charge des injecteurs : une ligne par relevé logs/**/vmstat-<injecteur>.log
+      # (leader à la racine, followers dans logs/<follower>/). Colonnes de vmstat -t :
+      # r=$1, si=$7, so=$8, id=$15, st=$17. Section absente si vmstat_enabled=false.
+      vmstat_files=$(find logs -type f -name 'vmstat-*.log' -printf '%f\t%p\n' 2>/dev/null | LC_ALL=C sort | cut -f2)
+      if [ "{{ vmstat_enabled | bool }}" != "True" ]; then
+        :
+      elif [ -z "$vmstat_files" ]; then
+        echo
+        echo "Charge des injecteurs : aucun relevé vmstat"
+      else
+        echo
+        echo "Charge des injecteurs (vmstat) :"
+        while IFS= read -r v; do
+          name=$(basename "$v" .log)
+          awk -v n="$name" '
+            $1 ~ /^[0-9]+$/ {
+              c++; s += $15
+              if (m == "" || $15 < m) m = $15
+              if ($17 > st) st = $17
+              if ($1 > r) r = $1
+              if ($7 + $8 > sw) sw = $7 + $8
+            }
+            END {
+              sub(/^vmstat-/, "", n)
+              if (c == 0) { printf "%-20s aucun relevé\n", n; exit }
+              flag = (m < 15 || st > 20) ? "  à surveiller" : ""
+              printf "%-20s CPU libre moy %3.0f %%  min %3d %%  steal max %3d %%  file max %3d  swap %d%s\n", n, s / c, m, st, r, sw, flag
+            }' "$v"
+        done <<< "$vmstat_files"
+      fi
+    } | tee "$outfile"
+    exit 0
+  args:
+    chdir: "{{ project }}"
+    executable: /bin/bash
+  register: test_summary
+  failed_when: false
+  changed_when: false
+
+- name: Fetch test summary to the results directory
+  ansible.builtin.fetch:
+    src: /tmp/infrajector-test-summary-{{ campaign }}.txt
+    dest: "{{ results_dir }}/{{ campaign }}/test-summary.txt"
+    flat: true
+  failed_when: false
+
+- name: Display test summary
+  ansible.builtin.debug:
+    msg: "{{ test_summary.stdout_lines | default(['No test summary lines found.'], true) }}"
+
+- name: conductor.sh status
+  vars:
+    labels:
+      "0": "complete"
+      "2": "incomplete"
+      "1": "error"
+      "124": "maximum duration exceeded (clean stop)"
+      "130": "interrupted"
+  block:
+    - name: Incomplete test accepted
+      ansible.builtin.debug:
+        msg: "WARNING: incomplete test (exit 2), accepted because accept_incomplete=true."
+      when: conductor_exit_code | int == 2 and accept_incomplete | bool
+
+    - name: Fail if the test is not complete
+      ansible.builtin.fail:
+        msg: >-
+          conductor.sh: {{ labels[conductor_exit_code | string] | default('code ' ~ conductor_exit_code) }}.
+          See {{ results_dir }}/{{ campaign }}/{{ results_archive }}
+      when: not (conductor_exit_code | int == 0 or (conductor_exit_code | int == 2 and accept_incomplete | bool))
