@@ -2,7 +2,7 @@
 
 # infrajector
 
-L'outil **infrajector** crée à la demande des injecteurs de charge temporaires pour [nextcloud-user-simulator](https://github.com/aukfood/nextcloud-user-simulator) (NUS). Une machine de pilotage permanente, sans navigateur, crée N VM injecteurs (Proxmox VE et/ou OVHcloud Public Cloud pour le moment), y lance la campagne NUS, rapatrie les résultats, puis détruit les VM. Une seule tâche Ansible enchaîne tout (`ansible/full-cycle.yml`), lancée depuis Semaphore ou à la main. L'outil est développé avec l’aide d’assistants IA.
+L'outil **infrajector** crée à la demande des injecteurs de charge temporaires pour [nextcloud-user-simulator](https://github.com/aukfood/nextcloud-user-simulator) (NUSim). Une machine de pilotage permanente, sans navigateur, crée N VM injecteurs (Proxmox VE et/ou OVHcloud Public Cloud pour le moment), y lance la campagne NUSim, rapatrie les résultats, puis détruit les VM. Une seule tâche Ansible enchaîne tout (`ansible/full-cycle.yml`), lancée depuis Semaphore ou à la main. L'outil est développé avec l’aide d’assistants IA.
 
 Vocabulaire : un **injecteur** est une VM qui fait tourner des navigateurs simulés ; le **leader** exécute `conductor.sh` et pilote les **followers** par SSH ; une **campagne** est un test nommé `<campaign>`. `<repo>` est le dépôt sur la machine de pilotage (`/srv/data/infrajector` pour Semaphore).
 
@@ -14,9 +14,9 @@ Identifiants et secrets dans l'environnement, valeurs réelles dans `local/` (no
 
 ## 1. Cycle d'une campagne
 
-1. **Image** : modèle de VM prêt à cloner, `injector-debian13` (Debian 13, Node.js, dépendances de Chromium, agent invité), construit avec Packer une fois par fournisseur. Chaque injecteur en est une copie ; NUS et les navigateurs sont installés à chaque campagne. À reconstruire seulement si `packer/` change.
+1. **Image** : modèle de VM prêt à cloner, `injector-debian13` (Debian 13, Node.js, dépendances de Chromium, agent invité), construit avec Packer une fois par fournisseur. Chaque injecteur en est une copie ; NUSim et les navigateurs sont installés à chaque campagne. À reconstruire seulement si `packer/` change.
 2. **Création** : OpenTofu clone N VM `inj-<campaign>-NN` (un workspace par campagne) et écrit `inventory.json`.
-3. **Test** : Ansible installe NUS, prépare SSH, vérifie les cibles, lance `conductor.sh` et relève la charge (`vmstat`).
+3. **Test** : Ansible installe NUSim, prépare SSH, vérifie les cibles, lance `conductor.sh` et relève la charge (`vmstat`).
 4. **Résultats** : rapatriés dans `<repo>/local/results/<campaign>/`, même si le test échoue.
 5. **Destruction** : `tofu destroy` du seul workspace de la campagne (sauf `keep_on_failure=true` après un échec).
 
@@ -39,7 +39,7 @@ cp examples/env-proxmox.example local/env-proxmox && cp examples/env-ovh.example
 | `cluster.tfvars` | Plusieurs nœuds Proxmox seulement : nœud du modèle et répartition des injecteurs par nœud (`injector_placements`, 6.2) |
 | `multi.yml` | Fournisseurs de la campagne (3.2) |
 | `<fournisseur>.pkrvars.hcl` | Variables Packer du build de l'image |
-| `scenarios/scenario.json` | Scénario NUS de la campagne |
+| `scenarios/scenario.json` | Scénario NUSim de la campagne |
 | `proxmox-vars.yml`, `ovh-vars.yml` (facultatifs) | Variables Ansible qui remplacent les valeurs par défaut, passées par `-e @fichier` |
 | `netbird-setup-key` (600) | Setup key NetBird, seule sur sa ligne |
 
@@ -163,7 +163,7 @@ Tout est dans `<repo>/local/results/<campaign>/`, rapatrié avant la destruction
 | Fichier | Contenu |
 |---|---|
 | `test-summary.txt` | Bilan du test, aussi affiché dans Semaphore (4.1) |
-| `results-<campaign>-*.tgz` | Archive NUS : `logs/` (leader ; followers dans `logs/<follower>/` ; relevés `vmstat`) et `artifacts/` |
+| `results-<campaign>-*.tgz` | Archive NUSim : `logs/` (leader ; followers dans `logs/<follower>/` ; relevés `vmstat`) et `artifacts/` |
 | `cycle-*.log` | Journal complet du cycle lancé depuis Semaphore (création, test, destruction) |
 | `full-cycle-*.log` | Journal de la partie test seule |
 | `inventory.json` | VM de la campagne : nom, rôle, IP, VMID, nœud (Proxmox) |
@@ -189,7 +189,7 @@ inj-<campaign>-ovh-01  CPU libre moy  51 %  min  18 %  steal max  59 %  file max
 | Colonne | Sens | À retenir |
 |---|---|---|
 | CPU libre moy / min | Part de CPU inactive | Proche de 0 : injecteur saturé |
-| steal max | CPU repris par l'hyperviseur, fréquent chez un fournisseur cloud | Non vu par le message de saturation de NUS |
+| steal max | CPU repris par l'hyperviseur, fréquent chez un fournisseur cloud | Non vu par le message de saturation de NUSim |
 | file max | Processus en attente de CPU | Supérieure au nombre de vCPU : attente CPU |
 | swap | Pages échangées | Non nul : manque de RAM |
 
@@ -207,13 +207,13 @@ Journal du cycle, première tâche en échec :
 grep -n -E 'fatal|FAILED|Error' <repo>/local/results/<campaign>/cycle-*.log | tail -n 30
 ```
 
-Journal NUS de tous les injecteurs, dans l'archive (erreurs et délais dépassés) :
+Journal NUSim de tous les injecteurs, dans l'archive (erreurs et délais dépassés) :
 
 ```bash
 tar xzOf $(ls -t <repo>/local/results/<campaign>/results-<campaign>-*.tgz | head -1) --wildcards 'logs/*' | grep -i -E 'timeout|timed out|error'
 ```
 
-Nettoyage NUS (données de test sur Nextcloud), depuis une machine qui a nextcloud-user-simulator et le `scenario.json` du test. Par défaut, supprime **tous** les salons `loadtest-*` et tous les comptes `userNN` ; `--current-only` limite au dernier test.
+Le nettoyage se fait depuis une machine qui a NUSim et le `scenario.json` du test. Par défaut, supprime **tous** les salons `loadtest-*` et tous les comptes `userNN` ; `--current-only` limite au dernier test.
 
 ```bash
 node cleanup.js scenario.json
@@ -266,7 +266,7 @@ Liste complète et défauts : `ansible/group_vars/all.yml`. Sans `providers` : `
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `tofu_state_root` | `<repo>/local/tofu-state` | **Base** du dossier d'état : `<tofu_state_root>-<provider>` |
-| `project_version` | `main` | Branche ou commit de NUS, la même sur tous les injecteurs |
+| `project_version` | `main` | Branche ou commit de NUSim, la même sur tous les injecteurs |
 | `max_injectors` | `10` | Plafond du total des `count` (garde-fou) |
 | `max_browsers_per_vm` | `2` | Navigateurs max par injecteur (~1 vCPU et 1 à 2 Go chacun) ; au-delà, échec `browser(s) for N PCs` |
 | `max_duration` | `3600` | Secondes ; au-delà, arrêt propre de `conductor.sh` |
