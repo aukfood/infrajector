@@ -2,7 +2,7 @@
 
 # infrajector
 
-L'outil **infrajector** crée à la demande des injecteurs de charge temporaires pour [nextcloud-user-simulator](https://github.com/aukfood/nextcloud-user-simulator) (NUSim). Une machine de pilotage permanente, sans navigateur, crée N VM injecteurs (Proxmox VE et/ou OVHcloud Public Cloud pour le moment), y lance la campagne NUSim, rapatrie les résultats, puis détruit les VM. Une seule tâche Ansible enchaîne tout (`ansible/full-cycle.yml`), lancée depuis Semaphore ou à la main. L'outil est développé avec l’aide d’assistants IA.
+L'outil **infrajector** crée à la demande des injecteurs de charge temporaires pour [nextcloud-user-simulator (NUSim)](https://github.com/aukfood/nextcloud-user-simulator). Une machine de pilotage permanente, sans navigateur, crée N VM injecteurs (Proxmox VE et/ou OVHcloud Public Cloud pour le moment), y lance la campagne NUSim, rapatrie les résultats, puis détruit les VM. Une seule tâche Ansible enchaîne tout (`ansible/full-cycle.yml`), lancée depuis Semaphore ou à la main. L'outil est développé avec l’aide d’assistants IA.
 
 Vocabulaire : un **injecteur** est une VM qui fait tourner des navigateurs simulés ; le **leader** exécute `conductor.sh` et pilote les **followers** par SSH ; une **campagne** est un test nommé `<campaign>`. `<repo>` est le dépôt sur la machine de pilotage (`/srv/data/infrajector` pour Semaphore).
 
