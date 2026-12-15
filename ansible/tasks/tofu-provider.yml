@@ -14,6 +14,8 @@
 
     # tofu_forced_vars (campaign, results_dir) en dernier : le module place les
     # -var-file après les -var, donc un .tfvars utilisateur l'emporterait.
+    # Avec multi.yml, injector_count du fournisseur (count) est ajouté ici,
+    # pour qu'il l'emporte aussi sur injector_count des .tfvars.
     - name: "Temporary file for forced OpenTofu variables ({{ tofu_provider.name }})"
       ansible.builtin.tempfile:
         suffix: .tfvars.json
@@ -22,7 +24,7 @@
 
     - name: "Write forced OpenTofu variables ({{ tofu_provider.name }})"
       ansible.builtin.copy:
-        content: "{{ tofu_forced_vars | to_json }}"
+        content: "{{ (tofu_forced_vars | combine({'injector_count': tofu_provider.extra_vars.injector_count} if 'injector_count' in tofu_provider.extra_vars else {})) | to_json }}"
         dest: "{{ tofu_forced_file.path }}"
         mode: "0600"
       check_mode: false
