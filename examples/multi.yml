@@ -1,12 +1,14 @@
 ---
 # Campagne multi-fournisseur : à copier vers local/multi.yml, puis
 # ansible-playbook full-cycle.yml -e @../local/multi.yml -e netbird_enabled=true ...
-# - Le PREMIER fournisseur de la liste porte le leader (changer l'ordre pour le déplacer).
-# - count : nombre d'injecteurs de ce fournisseur. La somme des count doit être comprise entre 2 et max_injectors (10 par défaut).
-#   max_injectors est dans ansible/group_vars/all.yml, et peut être remplacé dans extra_cycle_vars de Semaphore, qui prend le dessus.
-#   Ce count l'emporte sur injector_count de proxmox.tfvars et de ovh.tfvars.
-# - var_files : les .tfvars habituels (chemin absolu ou relatif à la racine du dépôt).
-# - NetBird obligatoire dès 2 fournisseurs : netbird_enabled=true (en -e ou dans les variables Semaphore).
+# Le PREMIER fournisseur de la liste porte le leader (changer l'ordre pour le déplacer).
+# count : nombre d'injecteurs de ce fournisseur. La somme des count doit être comprise entre 2 et max_injectors (10 par défaut).
+# max_injectors est dans ansible/group_vars/all.yml, et peut être remplacé dans extra_cycle_vars de Semaphore, qui prend le dessus.
+# Ce count l'emporte sur injector_count de proxmox.tfvars et de ovh.tfvars.
+# var_files : les .tfvars habituels (chemin absolu ou relatif à la racine du dépôt).
+# NetBird obligatoire dès 2 fournisseurs : netbird_enabled=true (en -e ou dans les variables Semaphore).
+# Commenter chaque fournisseur inutile pour le test.
+
 providers:
   - name: proxmox
     count: 1
