@@ -215,10 +215,18 @@ Journal NUSim de tous les injecteurs, dans l'archive (erreurs et délais dépass
 tar xzOf $(ls -t <repo>/local/results/<campaign>/results-<campaign>-*.tgz | head -1) --wildcards 'logs/*' | grep -i -E 'timeout|timed out|error'
 ```
 
-Le nettoyage se fait depuis une machine qui a NUSim et le `scenario.json` du test. Par défaut, supprime **tous** les salons `loadtest-*` et tous les comptes `userNN` ; `--current-only` limite au dernier test.
+Nettoyer depuis une machine qui a un clone à jour de NUSim, en pointant vers le `scenario.json` de la campagne. Par défaut, supprime **tous** les salons `loadtest-*` et tous les comptes `userNN` ; `--current-only` limite au dernier test.
+
+Si `conductor.sh` a échoué avant le nettoyage, extraire d'abord les fichiers d'état depuis l'archive de la campagne dans `logs/` de NUSim pour rétablir la politique de mots de passe et les aperçus OnlyOffice :
 
 ```bash
-node cleanup.js scenario.json
+tar -xzf <repo>/local/results/<campaign>/results-<campaign>-<AAAAMMJJTHHMMSSZ>.tgz logs/password-policy.json logs/office-previews.json
+```
+
+Lancer ensuite le nettoyage depuis le dossier NUSim :
+
+```bash
+node cleanup.js <repo>/local/scenarios/<scenario>.json
 ```
 
 ### 5.1 Vérifier la destruction

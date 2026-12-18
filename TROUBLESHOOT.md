@@ -20,6 +20,8 @@ Ouvrir le journal `<results_dir>/<campaign>/full-cycle-*.log` et chercher la **p
 | `injector_placements: at least injector_count entries (sum of count)` | Somme des `count` des placements inférieure au nombre d'injecteurs Proxmox. | Augmenter les `count` des placements ou baisser celui de `multi.yml`. |
 | `injector_placements: ipv4 can only be set on an entry with count = 1.` | `ipv4` imposée sur une entrée répétée. | Retirer `ipv4` (bloc d'adresses) ou passer `count` à 1. |
 | `unable to create VM <VMID>: config file already exists` (clone Proxmox, `vm_id_range` renseigné) | Le VMID tiré par tofu est déjà pris par une autre VM du cluster (autre campagne ou VM hors injecteurs). | Garder une plage large réservée aux injecteurs. Vérifier qui occupe ce VMID, puis relancer le cycle. |
+| `cfs-lock 'storage-…' error: got lock request timeout` (clonage ou destruction Proxmox) | Parallélisme OpenTofu par défaut (`10`) trop élevé sur un stockage partagé (ex. Ceph) : la file d'attente devant le verrou cluster dépasse 60 s. | Ajouter `TF_CLI_ARGS_apply="-parallelism=3"` et `TF_CLI_ARGS_destroy="-parallelism=3"` dans `local/env-proxmox` (voir `examples/env-proxmox.example`). En nettoyage manuel : `tofu destroy -parallelism=2`. |
+| `préparation trop longue : START_AT trop proche` (`conductor.sh`) | La création des comptes et documents dépasse `conductor_delay` (défaut `180` s). | Augmenter `conductor_delay` dans `extra_cycle_vars` ou `-e conductor_delay=420`. |
 
 ## Codes de sortie de `conductor.sh`
 
