@@ -100,7 +100,9 @@ Exemple (Proxmox + OVH, NetBird) :
   "extra_cycle_vars": {
     "project_version": "main",
     "max_injectors": 20,
-    "max_browsers_per_vm": 1
+    "max_browsers_per_vm": 1,
+    "max_duration": 3600,
+    "conductor_delay": 180
   }
 }
 ```

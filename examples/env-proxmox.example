@@ -27,3 +27,8 @@ export PVE_NODE="pve1"
 # export PVE_VLAN="20"                  # facultatif
 # export PVE_IMPORT_PATH="/var/lib/vz/import"  # seulement si la détection du chemin échoue
 
+# Limiter le parallélisme OpenTofu (défaut : 10) sur stockage partagé (ex. Ceph),
+# pour éviter les timeouts de verrou Proxmox lors des gros déploiements/destructions.
+# apply et destroy sont indépendants (destroy est souvent plus sensible au verrou).
+# export TF_CLI_ARGS_apply="-parallelism=3"
+# export TF_CLI_ARGS_destroy="-parallelism=3"
